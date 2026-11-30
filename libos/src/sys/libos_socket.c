@@ -703,7 +703,13 @@ ssize_t do_sendmsg(struct libos_handle* handle, struct iovec* iov, size_t iov_le
     sock->last_error = 0;
 
     if (!ret && !sock->can_be_written) {
-        ret = -EPIPE;
+        /* On Linux, a send on a UNIX socket that is not connected fails with ENOTCONN, but on a
+         * TCP socket that is not connected it fails with EPIPE. */
+        if (sock->domain == AF_UNIX && sock->state != SOCK_CONNECTED) {
+            ret = -ENOTCONN;
+        } else {
+            ret = -EPIPE;
+        }
     }
 
     unlock(&sock->lock);
