@@ -36,7 +36,7 @@ RUN apt-get update && apt-get satisfy -y \
 # dependencies for various tests, CI-Examples, etc.
 # busybox: CI-Examples/busybox
 # clang: asan and ubsan builds
-# cpio dwarves kmod qemu-kvm: for building kernel modules and running VMs
+# cpio dwarves kmod qemu-kvm zstd: for building kernel modules and running VMs
 # curl: CI-Examples/ra-tls-secret-prov
 # gdb: tested in libos suite
 # git: scripts/gitignore-test (among others)
@@ -89,7 +89,8 @@ RUN apt-get update && apt-get install -y \
     sqlite3 \
     wget \
     wrk \
-    zlib1g-dev
+    zlib1g-dev \
+    zstd
 
 # Use rustup because CI-Examples/rust dependencies may require a newer toolchain than apt provides.
 ENV RUSTUP_HOME=/opt/rustup \
