@@ -313,11 +313,31 @@ void add_thread(struct libos_thread* thread);
 void cleanup_thread(IDTYPE caller, void* thread);
 bool check_last_thread(bool mark_self_dead);
 
-int walk_thread_list(int (*callback)(struct libos_thread*, void*), void* arg, bool one_shot);
+/*
+ * Counts exiting threads whose `cleanup_thread()` has not finished yet. The async worker thread
+ * may still write to the `clear_child_tid` of such threads after they have removed themselves from
+ * the global thread list.
+ */
+extern uint64_t g_pending_thread_cleanups_cnt;
 
-/* Dump all current libos_thread entries from g_thread_list, getting one ref on each. */
-int dump_all_threads(struct libos_thread*** out_threads, size_t* out_cnt);
-void free_threads_array(struct libos_thread** threads, size_t count);
+/* Called by an exiting thread before it removes itself from the global thread list. */
+static inline void inc_pending_thread_cleanups(void) {
+    (void)__atomic_add_fetch(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELAXED);
+}
+
+/* Called after `cleanup_thread()` cleared `clear_child_tid`, or right away if `cleanup_thread()`
+ * will not run. */
+static inline void dec_pending_thread_cleanups(void) {
+    __atomic_fetch_sub(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELEASE);
+}
+
+/* Waits until the counter drops to zero. */
+static inline void wait_for_pending_thread_cleanups(void) {
+    while (__atomic_load_n(&g_pending_thread_cleanups_cnt, __ATOMIC_ACQUIRE) != 0)
+        PalThreadYieldExecution();
+}
+
+int walk_thread_list(int (*callback)(struct libos_thread*, void*), void* arg, bool one_shot);
 
 void get_handle_map(struct libos_handle_map* map);
 void put_handle_map(struct libos_handle_map* map);
@@ -343,4 +363,3 @@ noreturn void process_exit(int error_code, int term_signal);
 
 void release_robust_list(struct robust_list_head* head);
 void release_clear_child_tid(int* clear_child_tid);
-void wait_clear_child_tid(int* clear_child_tid, int child_tid);

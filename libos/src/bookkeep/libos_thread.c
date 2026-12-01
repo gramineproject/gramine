@@ -32,6 +32,9 @@
 static LISTP_TYPE(libos_thread) g_thread_list = LISTP_INIT;
 struct libos_lock g_thread_list_lock;
 
+/* Counter of pending thread cleanups, see libos_thread.h. */
+uint64_t g_pending_thread_cleanups_cnt = 0;
+
 static struct libos_signal_dispositions* alloc_default_signal_dispositions(void) {
     struct libos_signal_dispositions* dispositions = malloc(sizeof(*dispositions));
     if (!dispositions) {
@@ -486,6 +489,9 @@ void cleanup_thread(IDTYPE caller, void* arg) {
     /* notify parent if any */
     release_clear_child_tid(thread->clear_child_tid);
 
+    /* We will not touch this thread's app memory anymore. */
+    dec_pending_thread_cleanups();
+
     /* Put down our (possibly last) reference to this thread - we got the ownership from the caller.
      */
     put_thread(thread);
@@ -517,64 +523,6 @@ int walk_thread_list(int (*callback)(struct libos_thread*, void*), void* arg, bo
 out:
     unlock(&g_thread_list_lock);
     return ret;
-}
-
-void free_threads_array(struct libos_thread** threads, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        if (threads[i]) {
-            put_thread(threads[i]);
-        }
-    }
-
-    free(threads);
-}
-
-static size_t dump_all_threads_with_buf(struct libos_thread** threads, size_t max_count) {
-    size_t size = 0;
-
-    lock(&g_thread_list_lock);
-
-    struct libos_thread* thread;
-    LISTP_FOR_EACH_ENTRY(thread, &g_thread_list, list) {
-        if (size < max_count) {
-            threads[size] = thread;
-            get_thread(thread);
-        }
-        size++;
-    }
-
-    unlock(&g_thread_list_lock);
-    return size;
-}
-
-int dump_all_threads(struct libos_thread*** out_threads, size_t* out_cnt) {
-    size_t count = 1;
-
-    /* We take a snapshot of g_thread_list while holding g_thread_list_lock.
-     * If our buffer is too small, dump_all_threads_with_buf() returns the
-     * total number of threads ("needed_count"). We then retry with that exact
-     * size. Because "count" monotonically increases to "needed_count" for a
-     * given snapshot, the loop terminates as long as new threads aren't being
-     * created at this point. */
-    while (true) {
-        struct libos_thread** threads = calloc(count, sizeof(*threads));
-        if (!threads) {
-            return -ENOMEM;
-        }
-
-        size_t needed_count = dump_all_threads_with_buf(threads, count);
-        if (needed_count <= count) {
-            *out_threads = threads;
-            *out_cnt = needed_count;
-            return 0;
-        }
-
-        /* Need more space - retry with the actual count needed */
-        assert(needed_count > count);
-
-        free_threads_array(threads, count);
-        count = needed_count;
-    }
 }
 
 BEGIN_CP_FUNC(signal_dispositions) {
