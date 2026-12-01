@@ -32,6 +32,9 @@
 static LISTP_TYPE(libos_thread) g_thread_list = LISTP_INIT;
 struct libos_lock g_thread_list_lock;
 
+/* Counter of pending thread cleanups, see libos_thread.h. */
+uint64_t g_pending_thread_cleanups_cnt = 0;
+
 static struct libos_signal_dispositions* alloc_default_signal_dispositions(void) {
     struct libos_signal_dispositions* dispositions = malloc(sizeof(*dispositions));
     if (!dispositions) {
@@ -485,6 +488,9 @@ void cleanup_thread(IDTYPE caller, void* arg) {
 
     /* notify parent if any */
     release_clear_child_tid(thread->clear_child_tid);
+
+    /* We will not touch this thread's app memory anymore. */
+    dec_pending_thread_cleanups();
 
     /* Put down our (possibly last) reference to this thread - we got the ownership from the caller.
      */

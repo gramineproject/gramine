@@ -182,6 +182,10 @@ long libos_syscall_execve(const char* file, const char* const* argv, const char*
     }
     (void)kill_other_threads();
 
+    /* Wait until the async worker has cleared `clear_child_tid` of all exited threads, before we
+     * unmap the app memory below. */
+    wait_for_pending_thread_cleanups();
+
     /* All other threads are dead. Restoring initial value in case we stay inside same process
      * instance and call execve again. */
     __atomic_store_n(&first, 0, __ATOMIC_RELAXED);
