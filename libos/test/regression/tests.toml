@@ -126,6 +126,7 @@ manifests = [
   "sigprocmask_pending",
   "sigterm_multithread",
   "socket_ioctl",
+  "socket_send_unconnected",
   "spinlock",
   "stat_invalid_args",
   "synthetic",

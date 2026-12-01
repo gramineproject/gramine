@@ -141,6 +141,7 @@ tests = {
     'sigprocmask_pending': {},
     'sigterm_multithread': {},
     'socket_ioctl': {},
+    'socket_send_unconnected': {},
     'spinlock': {
         'include_directories': include_directories(
             # for `spinlock.h`
