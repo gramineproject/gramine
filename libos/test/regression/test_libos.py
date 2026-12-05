@@ -1241,6 +1241,10 @@ class TC_40_FileSystem(RegressionTestCase):
         self.assertIn('Hello World (exec_victim)!', stdout)
         self.assertIn('TEST OK', stdout)
 
+    def test_012_io_access(self):
+        stdout, _ = self.run_binary(['io_access'])
+        self.assertIn('TEST OK', stdout)
+
     def test_020_cpuinfo(self):
         with open('/proc/cpuinfo') as file_:
             cpuinfo = file_.read().strip().split('\n\n')[-1]
