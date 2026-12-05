@@ -22,6 +22,21 @@ long libos_syscall_readv(unsigned long fd, struct iovec* vec, unsigned long vlen
     if (!hdl)
         return -EBADF;
 
+    if (hdl->type == TYPE_PATH || !(hdl->acc_mode & MAY_READ)) {
+        ret = -EBADF;
+        goto out_no_unlock;
+    }
+
+    const struct libos_fs_ops* ops = hdl->fs ? hdl->fs->fs_ops : NULL;
+    if (!ops) {
+        ret = -EACCES;
+        goto out_no_unlock;
+    }
+    if (!hdl->is_dir && !ops->readv && !ops->read) {
+        ret = -EINVAL;
+        goto out_no_unlock;
+    }
+
     size_t arr_size;
     if (__builtin_mul_overflow(sizeof(*vec), vlen, &arr_size)) {
         ret = -EINVAL;
@@ -52,18 +67,8 @@ long libos_syscall_readv(unsigned long fd, struct iovec* vec, unsigned long vlen
         goto out;
     }
 
-    if (!(hdl->acc_mode & MAY_READ) || !hdl->fs || !hdl->fs->fs_ops) {
-        ret = -EACCES;
-        goto out;
-    }
-
-    if (hdl->fs->fs_ops->readv) {
-        ret = hdl->fs->fs_ops->readv(hdl, vec, vlen, &hdl->pos);
-        goto out;
-    }
-
-    if (!hdl->fs->fs_ops->read) {
-        ret = -EACCES;
+    if (ops->readv) {
+        ret = ops->readv(hdl, vec, vlen, &hdl->pos);
         goto out;
     }
 
@@ -72,7 +77,7 @@ long libos_syscall_readv(unsigned long fd, struct iovec* vec, unsigned long vlen
         if (!vec[i].iov_base)
             continue;
 
-        ssize_t b_vec = hdl->fs->fs_ops->read(hdl, vec[i].iov_base, vec[i].iov_len, &hdl->pos);
+        ssize_t b_vec = ops->read(hdl, vec[i].iov_base, vec[i].iov_len, &hdl->pos);
         if (b_vec < 0) {
             ret = bytes ?: b_vec;
             goto out;
@@ -93,46 +98,59 @@ out_no_unlock:
 }
 
 long libos_syscall_writev(unsigned long fd, struct iovec* vec, unsigned long vlen) {
-    size_t arr_size;
-    if (__builtin_mul_overflow(sizeof(*vec), vlen, &arr_size))
-        return -EINVAL;
-    if (!is_user_memory_readable(vec, arr_size))
-        return -EINVAL;
-
-    for (size_t i = 0; i < vlen; i++) {
-        if (vec[i].iov_base) {
-            if (!access_ok(vec[i].iov_base, vec[i].iov_len))
-                return -EINVAL;
-            if (!is_user_memory_readable(vec[i].iov_base, vec[i].iov_len))
-                return -EFAULT;
-        }
-    }
+    int ret = 0;
 
     struct libos_handle* hdl = get_fd_handle(fd, NULL, NULL);
     if (!hdl)
         return -EBADF;
 
-    maybe_lock_pos_handle(hdl);
+    if (hdl->type == TYPE_PATH || !(hdl->acc_mode & MAY_WRITE)) {
+        ret = -EBADF;
+        goto out_no_unlock;
+    }
 
-    int ret = 0;
+    const struct libos_fs_ops* ops = hdl->fs ? hdl->fs->fs_ops : NULL;
+    if (!ops) {
+        ret = -EACCES;
+        goto out_no_unlock;
+    }
+    if (!hdl->is_dir && !ops->writev && !ops->write) {
+        ret = -EINVAL;
+        goto out_no_unlock;
+    }
+
+    size_t arr_size;
+    if (__builtin_mul_overflow(sizeof(*vec), vlen, &arr_size)) {
+        ret = -EINVAL;
+        goto out_no_unlock;
+    }
+    if (!is_user_memory_readable(vec, arr_size)) {
+        ret = -EINVAL;
+        goto out_no_unlock;
+    }
+
+    for (size_t i = 0; i < vlen; i++) {
+        if (vec[i].iov_base) {
+            if (!access_ok(vec[i].iov_base, vec[i].iov_len)) {
+                ret = -EINVAL;
+                goto out_no_unlock;
+            }
+            if (!is_user_memory_readable(vec[i].iov_base, vec[i].iov_len)) {
+                ret = -EFAULT;
+                goto out_no_unlock;
+            }
+        }
+    }
+
+    maybe_lock_pos_handle(hdl);
 
     if (hdl->is_dir) {
         ret = -EISDIR;
         goto out;
     }
 
-    if (!(hdl->acc_mode & MAY_WRITE) || !hdl->fs || !hdl->fs->fs_ops) {
-        ret = -EACCES;
-        goto out;
-    }
-
-    if (hdl->fs->fs_ops->writev) {
-        ret = hdl->fs->fs_ops->writev(hdl, vec, vlen, &hdl->pos);
-        goto out;
-    }
-
-    if (!hdl->fs->fs_ops->write) {
-        ret = -EACCES;
+    if (ops->writev) {
+        ret = ops->writev(hdl, vec, vlen, &hdl->pos);
         goto out;
     }
 
@@ -141,7 +159,7 @@ long libos_syscall_writev(unsigned long fd, struct iovec* vec, unsigned long vle
         if (!vec[i].iov_base)
             continue;
 
-        ssize_t b_vec = hdl->fs->fs_ops->write(hdl, vec[i].iov_base, vec[i].iov_len, &hdl->pos);
+        ssize_t b_vec = ops->write(hdl, vec[i].iov_base, vec[i].iov_len, &hdl->pos);
         if (b_vec < 0) {
             ret = bytes ?: b_vec;
             goto out;
@@ -153,6 +171,7 @@ long libos_syscall_writev(unsigned long fd, struct iovec* vec, unsigned long vle
     ret = bytes;
 out:
     maybe_unlock_pos_handle(hdl);
+out_no_unlock:
     put_handle(hdl);
     if (ret == -EINTR) {
         ret = -ERESTARTSYS;
