@@ -62,6 +62,7 @@ tests = {
     'host_root_fs': {},
     'hostname': {},
     'init_fail': {},
+    'io_access': {},
     'itimer': {},
     'keys': {},
     'kill_all': {},

@@ -1,10 +1,18 @@
 #include <ctype.h>
+#include <sys/uio.h>
 
 #include "common.h"
 
 static void open_close_input_fd(const char* input_path) {
     int fi = open_input_fd(input_path);
     printf("open(%s) input OK\n", input_path);
+
+    char byte        = 0;
+    struct iovec iov = {.iov_base = &byte, .iov_len = sizeof(byte)};
+    ssize_t ret      = writev(fi, &iov, 1);
+    if (ret != -1 || errno != EBADF)
+        fatal_error("writev on O_RDONLY returned %zd (errno %d), expected EBADF\n", ret, errno);
+
     close_fd(input_path, fi);
     printf("close(%s) input OK\n", input_path);
 
@@ -37,6 +45,13 @@ static void open_close_input_stdio(const char* input_path) {
 static void open_close_output_fd(const char* output_path) {
     int fo = open_output_fd(output_path, /*rdwr=*/false);
     printf("open(%s) output OK\n", output_path);
+
+    char byte        = 0;
+    struct iovec iov = {.iov_base = &byte, .iov_len = sizeof(byte)};
+    ssize_t ret      = readv(fo, &iov, 1);
+    if (ret != -1 || errno != EBADF)
+        fatal_error("readv on O_WRONLY returned %zd (errno %d), expected EBADF\n", ret, errno);
+
     close_fd(output_path, fo);
     printf("close(%s) output OK\n", output_path);
 
