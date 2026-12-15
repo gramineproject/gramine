@@ -199,6 +199,15 @@ typedef uint32_t pal_prot_flags_t; /* bitfield */
 #define PAL_PROT_LAZYALLOC 0x10
 #define PAL_PROT_MASK      0x1F
 
+/* Internal handshake bit between LibOS and the SGX PAL, not a protection: when the memory
+ * bookkeeping `get_vma_info` upcall returns this bit in the protection flags of a lazily
+ * allocated VMA, the PAL must invoke the lazy-page fill upcall (see
+ * `PalSetLazyPageFillUpcall`) on the page right after committing it, so that LibOS can fill
+ * it with file contents instead of leaving it zeroed. The PAL strips this bit before using
+ * the flags; it is deliberately outside `PAL_PROT_MASK` and must never be passed to
+ * `PalVirtualMemoryAlloc`/`PalVirtualMemoryProtect`. */
+#define PAL_PROT_FILL_ON_FAULT 0x20
+
 struct pal_initial_mem_range {
     uintptr_t start;
     uintptr_t end;
@@ -260,6 +269,32 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
                                     int (*free)(uintptr_t addr, size_t size),
                                     int (*get_vma_info)(uintptr_t addr,
                                                         pal_prot_flags_t* out_prot_flags));
+
+/*!
+ * \\brief Set the upcall invoked on lazily committed pages that need filling
+ *
+ * \\param fill_lazy_page  Function to call with the address of a just-committed page whose
+ *                        VMA was reported with `PAL_PROT_FILL_ON_FAULT`. It must fill the
+ *                        page with the contents the VMA is backed by and return 0, or
+ *                        return a negative PAL error to fail the fault (in which case the
+ *                        fault is propagated instead of being resolved with a zero page).
+ *
+ * Only the SGX PAL uses this upcall, and only on VMAs whose bookkeeping info carries
+ * `PAL_PROT_FILL_ON_FAULT`; on all other VMAs and hosts the lazy-commit path is unchanged.
+ */
+void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr));
+
+/*!
+ * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
+ *
+ * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
+ * page is intercepted by the PAL, the page is committed, and the fill upcall runs.
+ * On every other host (and on SGX1) lazily allocated pages are completed by the host
+ * kernel or are not lazy at all, the fill upcall never runs, and callers must not
+ * rely on it. LibOS uses this as the gate for its page cache: with a false answer,
+ * no VMA is ever marked as fill-on-fault.
+ */
+bool PalLazyPageFillSupported(void);
 
 /*
  * PROCESS CREATION

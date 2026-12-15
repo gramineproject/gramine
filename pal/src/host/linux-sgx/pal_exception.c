@@ -525,7 +525,11 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
         pal_prot_flags_t prot_flags;
 
         if (g_mem_bkeep_get_vma_info_upcall(addr, &prot_flags) == 0) {
-            prot_flags &= ~PAL_PROT_LAZYALLOC;
+            /* LibOS may mark a lazily allocated VMA as backed by file contents: the page then
+             * has to be filled by LibOS right after it is committed (see the fill upcall
+             * below). The bit is an internal handshake, not a protection. */
+            bool needs_fill = !!(prot_flags & PAL_PROT_FILL_ON_FAULT);
+            prot_flags &= ~(PAL_PROT_LAZYALLOC | PAL_PROT_FILL_ON_FAULT);
 
             if (((ctx.err & ERRCD_W) && !(prot_flags & PAL_PROT_WRITE)) ||
                 ((ctx.err & ERRCD_I) && !(prot_flags & PAL_PROT_EXEC)) ||
@@ -547,10 +551,65 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
              * This avoids a potential security issue where a malicious host could trick us into
              * committing the page twice (which would effectively allow the host to replace a
              * lazily-allocated page with 0s) by removing the page and forcing a page fault. */
-            int ret = commit_lazy_alloc_pages(ALLOC_ALIGN_DOWN_PTR(addr), /*count=*/1, prot_flags);
+            uintptr_t page_addr = ALLOC_ALIGN_DOWN_PTR(addr);
+
+            /* Remember whether the page is still uncommitted (its lazy-commit tracker bit
+             * set): if the fill below fails, a page committed by this very fault must go
+             * back to the lazy state, so that a later access faults and retries the fill
+             * instead of reading the zero page committed here. */
+            uint8_t lazy_bits = 0;
+            if (needs_fill)
+                get_lazy_commit_pages_bitvector_slice(page_addr, /*page_count=*/1, &lazy_bits);
+            bool was_lazy = needs_fill && (lazy_bits & 0x1);
+
+            int ret = commit_lazy_alloc_pages(page_addr, /*count=*/1, prot_flags);
             if (ret < 0) {
                 log_error("failed to lazily allocate page at 0x%lx: %s", addr, pal_strerror(ret));
                 _PalProcessExit(1);
+            }
+            if (needs_fill) {
+                /* The just-committed page is zeroed; let LibOS fill it with the contents the
+                 * VMA is backed by. The fill copies into the page, so the page must be
+                 * writable while it runs even if the VMA itself is read-only; the VMA
+                 * protection is restored before resuming, so a user store to a read-only
+                 * mapping still faults. If filling fails (e.g. the page lies beyond the
+                 * current end of the backing file), the fault must fail: propagate it
+                 * instead of silently handing out a zero page. */
+                assert(g_mem_bkeep_fill_lazy_page_upcall);
+                bool widen = !(prot_flags & PAL_PROT_WRITE);
+                if (widen) {
+                    ret = set_committed_pages_permissions(page_addr, /*page_count=*/1,
+                                                          prot_flags | PAL_PROT_WRITE);
+                    if (ret < 0) {
+                        log_error("failed to make page at 0x%lx writable for filling: %s",
+                                  addr, pal_strerror(ret));
+                        _PalProcessExit(1);
+                    }
+                }
+                ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr);
+                if (widen) {
+                    int ret2 = set_committed_pages_permissions(page_addr, /*page_count=*/1,
+                                                               prot_flags);
+                    if (ret2 < 0) {
+                        log_error("failed to restore page permissions at 0x%lx: %s", addr,
+                                  pal_strerror(ret2));
+                        _PalProcessExit(1);
+                    }
+                }
+                if (ret < 0) {
+                    if (was_lazy) {
+                        /* The fill failed: return the page committed above to the lazy
+                         * state (see the comment at `was_lazy`). */
+                        int ret2 = uncommit_then_lazy_realloc_pages(page_addr,
+                                                                    /*page_count=*/1);
+                        if (ret2 < 0) {
+                            log_error("failed to return page at 0x%lx to the lazy state: %s",
+                                      addr, pal_strerror(ret2));
+                            _PalProcessExit(1);
+                        }
+                    }
+                    goto propagate_memfault;
+                }
             }
             goto out;
         } else if (ADDR_IN_PAL(uc->rip)) {

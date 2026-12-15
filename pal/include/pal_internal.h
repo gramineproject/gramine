@@ -315,6 +315,9 @@ const char* pal_event_name(enum pal_event event);
 #include "uthash.h"
 
 extern int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_flags);
+extern int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr);
+
+bool _PalLazyPageFillSupported(void);
 
 void _PalGetLazyCommitPages(uintptr_t addr, size_t size, uint8_t* bitvector);
 int _PalFreeThenLazyReallocCommittedPages(void* addr, uint64_t size);
