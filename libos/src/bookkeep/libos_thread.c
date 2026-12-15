@@ -490,7 +490,7 @@ void cleanup_thread(IDTYPE caller, void* arg) {
     release_clear_child_tid(thread->clear_child_tid);
 
     /* We will not touch this thread's app memory anymore. */
-    dec_pending_thread_cleanups();
+    dec_pending_thread_cleanups(thread);
 
     /* Put down our (possibly last) reference to this thread - we got the ownership from the caller.
      */

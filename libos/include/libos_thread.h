@@ -320,14 +320,19 @@ bool check_last_thread(bool mark_self_dead);
  */
 extern uint64_t g_pending_thread_cleanups_cnt;
 
-/* Called by an exiting thread before it removes itself from the global thread list. */
-static inline void inc_pending_thread_cleanups(void) {
+/* Called by an exiting thread before it removes itself from the global thread list. Does nothing
+ * for the main thread, which never runs `cleanup_thread()`. */
+static inline void inc_pending_thread_cleanups(struct libos_thread* thread) {
+    if (thread->pal_handle == g_pal_public_state->first_thread)
+        return;
     (void)__atomic_add_fetch(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELAXED);
 }
 
-/* Called after `cleanup_thread()` cleared `clear_child_tid`, or right away if `cleanup_thread()`
- * will not run. */
-static inline void dec_pending_thread_cleanups(void) {
+/* Called after `cleanup_thread()` cleared `clear_child_tid` of the exiting thread, or right away if
+ * `cleanup_thread()` will not run. Does nothing for the main thread. */
+static inline void dec_pending_thread_cleanups(struct libos_thread* thread) {
+    if (thread->pal_handle == g_pal_public_state->first_thread)
+        return;
     __atomic_fetch_sub(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELEASE);
 }
 
