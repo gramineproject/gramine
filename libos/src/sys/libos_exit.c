@@ -62,6 +62,11 @@ noreturn void thread_exit(int error_code, int term_signal) {
         cur_thread->robust_list = NULL;
     }
 
+    /* The async worker writes to `clear_child_tid` of a non-main thread after the thread has left
+     * the threads list. Increment the counter before leaving the list, so that `execve()` sees this
+     * unfinished cleanup before it unmaps the app memory. */
+    inc_pending_thread_cleanups(cur_thread);
+
     /* Remove current thread from the threads list. */
     if (!check_last_thread(/*mark_self_dead=*/true)) {
         if (cur_thread->pal_handle == g_pal_public_state->first_thread) {
@@ -113,6 +118,8 @@ noreturn void thread_exit(int error_code, int term_signal) {
         if (ret < 0) {
             log_error("failed to set up async cleanup_thread (exiting without clear child tid),"
                       " return code: %s", unix_strerror(ret));
+            /* `cleanup_thread` will never run for this thread, so there is no pending cleanup. */
+            dec_pending_thread_cleanups(cur_thread);
             /* `cleanup_thread` did not get this reference, clean it. We have to be careful, as
              * this is most likely the last reference and will free this `cur_thread`. */
             put_thread(cur_thread);
@@ -123,6 +130,9 @@ noreturn void thread_exit(int error_code, int term_signal) {
         PalThreadExit(&cur_thread->clear_child_tid_pal);
         /* UNREACHABLE */
     }
+
+    /* We are the last thread: `cleanup_thread()` will not be used, the whole process exits. */
+    dec_pending_thread_cleanups(cur_thread);
 
     /* Clear file (POSIX) locks before we notify parent: after a successful `wait()` by parent, our
      * locks should already be gone. */
