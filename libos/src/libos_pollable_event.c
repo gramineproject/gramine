@@ -4,6 +4,7 @@
  */
 
 #include "api.h"
+#include "libos_accept_driver.h"
 #include "libos_internal.h"
 #include "libos_pollable_event.h"
 #include "libos_utils.h"
@@ -49,6 +50,7 @@ int create_pollable_event(struct libos_pollable_event* event) {
     ret = 0;
 
 out:;
+    libos_accept_driver_unregister(srv_handle);
     int tmp_ret = pal_to_unix_errno(PalStreamDelete(srv_handle, PAL_DELETE_ALL));
     PalObjectDestroy(srv_handle);
     if (!ret && tmp_ret) {

@@ -196,6 +196,13 @@ struct libos_handle {
     bool needs_et_poll_in;
     /* Same as above but for `EPOLLOUT` events. */
     bool needs_et_poll_out;
+    /* Same as above but for `EPOLLERR`/`EPOLLHUP` events. Error and hang-up are
+     * permanent states of a dead handle and the PAL reports them on every wait,
+     * so an already-delivered hang-up must not be delivered again: without this,
+     * every `epoll_wait` on a set containing such a handle returns immediately
+     * forever and no wait can ever block. Rearmed the same way as the two flags
+     * above (registration, control change, or an operation on the handle). */
+    bool needs_et_poll_errhup;
 
     char* uri; /* PAL URI for this handle (if any). Does not change. */
 
