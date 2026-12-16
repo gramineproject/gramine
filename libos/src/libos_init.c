@@ -15,6 +15,7 @@
 #include "libos_fs_lock.h"
 #include "libos_handle.h"
 #include "libos_internal.h"
+#include "libos_accept_driver.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -474,6 +475,7 @@ noreturn void libos_init(const char* const* argv, const char* const* envp) {
     RUN_INIT(init_elf_objects);
     RUN_INIT(init_signal_handling);
     RUN_INIT(init_ipc_worker);
+    RUN_INIT(init_accept_driver);
 
     if (g_pal_public_state->parent_process) {
         int ret = connect_to_process(g_process_ipc_ids.parent_vmid);
@@ -596,6 +598,12 @@ int create_pipe(char* name, char* uri, size_t size, PAL_HANDLE* hdl, bool use_vm
             }
             return pal_to_unix_errno(ret);
         }
+
+        /* Every server end created here is a listening pipe; register it with
+         * the accept driver (see `libos_accept_driver.c`). Callers unregister
+         * it before destroying it (the IPC worker's own listener lives for the
+         * whole process and is never unregistered). */
+        libos_accept_driver_register(pipe);
 
         break; /* succeeded in creating the pipe with random/vmid name */
     }

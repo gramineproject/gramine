@@ -111,7 +111,13 @@ void check_connect_inprogress_on_poll(struct libos_handle* handle, bool error_ev
     }
 
     if (error_event) {
-        sock->last_error = ECONNREFUSED;
+        /* The recorded failure must be the code a blocking connect to the same
+         * target produces. For IP sockets that is the refusal class below. For
+         * UNIX sockets, the connect op presents every PAL connect failure as
+         * ENOENT (a pipe whose other end never became accept-ready is
+         * indistinguishable from a path nobody listens on), so the asynchronous
+         * failure lands the same code. */
+        sock->last_error = sock->domain == AF_UNIX ? ENOENT : ECONNREFUSED;
         goto out;
     }
 
@@ -122,6 +128,38 @@ void check_connect_inprogress_on_poll(struct libos_handle* handle, bool error_ev
     sock->state = SOCK_CONNECTED;
 out:
     unlock(&sock->lock);
+}
+
+/*
+ * A `getsockopt(SO_ERROR)` read on a socket with a connect still in progress must
+ * not report a stale `EINPROGRESS` for an attempt that has in fact already
+ * resolved, and must not require the application to poll first: probe the PAL
+ * handle (zero host-poll timeout; the PAL's own bounded handshake wait still
+ * applies) and run the usual completion check on its outcome, exactly as a poll
+ * would. An attempt that has not resolved leaves the state untouched.
+ */
+static void update_connect_state_on_query(struct libos_handle* handle) {
+    struct libos_sock_handle* sock = &handle->info.sock;
+
+    if (!__atomic_load_n(&sock->connecting_in_progress, __ATOMIC_ACQUIRE))
+        return;
+
+    PAL_HANDLE pal_handle = __atomic_load_n(&sock->pal_handle, __ATOMIC_ACQUIRE);
+    if (!pal_handle)
+        return;
+
+    pal_wait_flags_t events     = PAL_WAIT_READ | PAL_WAIT_WRITE;
+    pal_wait_flags_t ret_events = 0;
+    uint64_t timeout_us         = 0;
+    if (PalStreamsWaitEvents(1, &pal_handle, &events, &ret_events, &timeout_us) < 0)
+        return;
+
+    if (ret_events & (PAL_WAIT_READ | PAL_WAIT_WRITE | PAL_WAIT_ERROR
+                      | PAL_WAIT_HANG_UP)) {
+        check_connect_inprogress_on_poll(handle,
+                                         !!(ret_events & (PAL_WAIT_ERROR
+                                                           | PAL_WAIT_HANG_UP)));
+    }
 }
 
 long libos_syscall_socket(int family, int type, int protocol) {
@@ -246,21 +284,41 @@ long libos_syscall_socketpair(int family, int type, int protocol, int* sv) {
     sock1->local_addrlen = sizeof(sock1->local_addr.ss_family);
     unlock(&sock1->lock);
 
+    /* The connect below is performed as an in-progress (nonblocking PAL)
+     * attempt: a blocking PAL connect waits for the pipe handshake, whose
+     * accept half only the accept call further below - on this same thread -
+     * can drive, so a blocking connect here could never resolve before the
+     * accept that happens after it returns. The connecting socket is
+     * therefore temporarily marked nonblocking (it has no PAL handle yet, so
+     * this only saves the flag), the accept drives the rendezvous, and the
+     * attempt is completed through the usual in-progress completion check
+     * before the pair is handed out. */
+    ret = set_handle_nonblocking(handle2, /*on=*/true);
+    if (ret < 0) {
+        goto out;
+    }
+
     lock(&sock2->lock);
     ret = sock2->ops->create(handle2);
     if (ret < 0) {
         unlock(&sock2->lock);
         goto out;
     }
-    bool inprogress_unused;
-    ret = sock2->ops->connect(handle2, &addr, sizeof(addr), &inprogress_unused);
+    bool inprogress = false;
+    ret = sock2->ops->connect(handle2, &addr, sizeof(addr), &inprogress);
     if (ret < 0) {
         unlock(&sock2->lock);
         goto out;
     }
-    sock2->state = SOCK_CONNECTED;
-    sock2->can_be_read = true;
-    sock2->can_be_written = true;
+    if (inprogress) {
+        sock2->state = SOCK_CONNECTING;
+        __atomic_store_n(&sock2->connecting_in_progress, true, __ATOMIC_RELEASE);
+        sock2->last_error = EINPROGRESS;
+    } else {
+        sock2->state = SOCK_CONNECTED;
+        sock2->can_be_read = true;
+        sock2->can_be_written = true;
+    }
     /* Socketpair UNIX sockets have no meaningful addresses, but correct domain. */
     sock2->remote_addr.ss_family = AF_UNIX;
     sock2->remote_addrlen = sizeof(sock2->remote_addr.ss_family);
@@ -273,8 +331,36 @@ long libos_syscall_socketpair(int family, int type, int protocol, int* sv) {
         goto out;
     }
 
+    if (inprogress) {
+        /* The accepted end is accept-ready, which means the rendezvous
+         * completed; resolve the connecting end's outcome through the same
+         * probe the SO_ERROR query path uses: on a pipe handle,
+         * `PalStreamsWaitEvents()` first performs the PAL's bounded handshake
+         * wait, so the probe reports the attempt's final outcome and the
+         * completion check moves the socket to its end state. (The probe takes
+         * the socket lock itself; this handle is not published yet, so no
+         * other thread can observe the intermediate state.) */
+        update_connect_state_on_query(handle2);
+        lock(&sock2->lock);
+        if (sock2->state != SOCK_CONNECTED) {
+            ret = sock2->last_error && sock2->last_error != EINPROGRESS
+                      ? -((int)sock2->last_error)
+                      : -EIO;
+            unlock(&sock2->lock);
+            goto out;
+        }
+        unlock(&sock2->lock);
+    }
+
     if (is_nonblocking) {
         ret = set_handle_nonblocking(handle2, is_nonblocking);
+        if (ret < 0) {
+            goto out;
+        }
+    } else if (inprogress) {
+        /* Restore the blocking mode the caller asked for (the connect above
+         * was temporarily marked nonblocking). */
+        ret = set_handle_nonblocking(handle2, /*on=*/false);
         if (ret < 0) {
             goto out;
         }
@@ -1448,6 +1534,12 @@ long libos_syscall_getsockopt(int fd, int level, int optname, char* optval, int*
     }
 
     struct libos_sock_handle* sock = &handle->info.sock;
+
+    if (level == SOL_SOCKET && optname == SO_ERROR) {
+        /* Resolve a still-in-progress connect attempt first, so the value read
+         * below is its outcome, not a stale `EINPROGRESS`. */
+        update_connect_state_on_query(handle);
+    }
 
     lock(&sock->lock);
     switch (level) {
