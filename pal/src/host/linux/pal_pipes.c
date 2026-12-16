@@ -96,6 +96,13 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_
     if (handle->hdr.type != PAL_TYPE_PIPESRV)
         return PAL_ERROR_NOTSERVER;
 
+    if (options & PAL_OPTION_DRIVE_ONLY) {
+        /* Nothing to drive in this PAL: a host connection completes natively
+         * (there is no per-connection setup to start ahead of the claiming
+         * accept), so there is never accept-side work to do early. */
+        return PAL_ERROR_TRYAGAIN;
+    }
+
     static_assert(O_NONBLOCK == SOCK_NONBLOCK, "assumed below");
     int flags = PAL_OPTION_TO_LINUX_OPEN(options) | SOCK_CLOEXEC;
     int newfd = DO_SYSCALL(accept4, handle->pipe.fd, NULL, NULL, flags);

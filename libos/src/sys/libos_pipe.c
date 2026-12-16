@@ -5,6 +5,7 @@
  * Implementation of system calls "pipe", "pipe2", "mknod", and "mknodat".
  */
 
+#include "libos_accept_driver.h"
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
@@ -34,8 +35,18 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int 
         return ret;
     }
 
+    /* The connecting end is opened as a nonblocking (in-progress) PAL attempt,
+     * even for a blocking pipe: a blocking PAL connect waits for the pipe
+     * handshake, whose accept half only the `PalStreamWaitForClient()` below -
+     * on this same thread - can drive, so a blocking connect here could never
+     * resolve before the accept call that happens after it returns. With the
+     * attempt in flight, the accept call drives the accept side of the
+     * rendezvous, and the connecting end's outcome is confirmed afterwards
+     * (before the pair is handed out, so nothing about the pair's readiness is
+     * deferred to its first use). */
     ret = PalStreamOpen(uri, PAL_ACCESS_RDWR, /*share_flags=*/0, PAL_CREATE_IGNORED,
-                        LINUX_OPEN_FLAGS_TO_PAL_OPTIONS(flags), &hdl2);
+                        LINUX_OPEN_FLAGS_TO_PAL_OPTIONS(flags) | PAL_OPTION_NONBLOCK,
+                        &hdl2);
     if (ret < 0) {
         ret = pal_to_unix_errno(ret);
         log_error("pipe connection failure");
@@ -49,6 +60,32 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int 
         ret = pal_to_unix_errno(ret);
         log_error("pipe acceptance failure");
         goto out;
+    }
+
+    /* The accepted end is accept-ready, which means the rendezvous completed;
+     * confirm the connecting end's outcome through the PAL wait, whose
+     * per-handle handshake wait resolves (or reports the attempt's error)
+     * within the PAL's handshake bound. */
+    {
+        pal_wait_flags_t events     = PAL_WAIT_WRITE;
+        pal_wait_flags_t ret_events = 0;
+        uint64_t timeout_us         = 0;
+        ret = PalStreamsWaitEvents(1, &hdl2, &events, &ret_events, &timeout_us);
+        if (ret < 0) {
+            ret = pal_to_unix_errno(ret);
+            log_error("pipe connection confirmation failure");
+            goto out;
+        }
+        if (ret_events & PAL_WAIT_ERROR) {
+            ret = pal_to_unix_errno(PAL_ERROR_CONNFAILED);
+            log_error("pipe connection failure");
+            goto out;
+        }
+        if (!(ret_events & PAL_WAIT_WRITE)) {
+            ret = -EIO;
+            log_error("pipe connection confirmation failure");
+            goto out;
+        }
     }
 
     assert(!srv->pal_handle);
@@ -74,11 +111,19 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int 
         if (ret < 0) {
             goto out;
         }
+    } else {
+        /* The connecting end was opened as a nonblocking PAL attempt (see
+         * above); restore the blocking mode the caller asked for. The accepted
+         * end already carries it (the accept call above applied it). */
+        ret = set_handle_nonblocking(cli, /*on=*/false);
+        if (ret < 0)
+            goto out;
     }
 
     ret = 0;
 
 out:;
+    libos_accept_driver_unregister(hdl0);
     int tmp_ret = PalStreamDelete(hdl0, PAL_DELETE_ALL);
     PalObjectDestroy(hdl0);
     if (ret || tmp_ret) {

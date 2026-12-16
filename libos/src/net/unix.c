@@ -16,6 +16,7 @@
 
 #include "crypto.h"
 #include "hex.h"
+#include "libos_accept_driver.h"
 #include "libos_fs.h"
 #include "libos_internal.h"
 #include "libos_socket.h"
@@ -154,6 +155,12 @@ static int bind(struct libos_handle* handle, void* addr, size_t addrlen) {
 
     __atomic_store_n(&handle->info.sock.pal_handle, pal_handle, __ATOMIC_RELEASE);
 
+    /* From here on this handle is a listening pipe: register it with the
+     * accept driver, which produces accept-readiness for its connections
+     * (see `libos_accept_driver.c`). Unregistered in the socket `close` op
+     * before the PAL handle is destroyed. */
+    libos_accept_driver_register(pal_handle);
+
     static_assert(sizeof(struct sockaddr_un) < sizeof(sock->local_addr),
                   "need additional space for a nullbyte");
     sock->local_addrlen = addrlen;
@@ -266,7 +273,15 @@ static int connect(struct libos_handle* handle, void* addr, size_t addrlen, bool
     }
 
     interrupt_epolls(handle);
-    *out_inprogress = false;
+    /* The PAL completes a nonblocking pipe connect asynchronously (its secure-session
+     * handshake runs on a helper thread and resolves later), while a blocking connect
+     * returns only once the handshake completed or failed. Report a nonblocking
+     * connect as in progress, so that the socket stays in the connecting state - with
+     * the syscall layer gating reads, writes and shutdown, and the poll completion
+     * check resolving the outcome - instead of claiming a connection that may still
+     * fail. Blocking and nonblocking connects share one failure semantics in the PAL;
+     * asynchrony only decides when the failure is delivered. */
+    *out_inprogress = !!(options & PAL_OPTION_NONBLOCK);
     return 0;
 }
 
