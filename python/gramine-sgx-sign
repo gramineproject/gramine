@@ -5,6 +5,7 @@
 #                    Wojtek Porczyk <woju@invisiblethingslab.com>
 
 import datetime
+import pathlib
 import re
 import sys
 import textwrap
@@ -136,6 +137,22 @@ def main(ctx, with_, output, libpal, manifest_file, date, sigfile, depfile, verb
 
     with open(output, 'wb') as f:
         manifest.dump(f)
+
+    if manifest.page_list_data:
+        # The expansion above rebuilt the merged trusted-file page list and
+        # its root hash (sgx.page_list_sha256 in the output manifest) from the
+        # current file bytes. Refresh the `.pagelist` sidecar next to the
+        # output with the same derivation the manifest tool uses, so the
+        # signed root and the sidecar can never diverge: the runtime anchors
+        # the sidecar against the root and refuses to start on a mismatch.
+        out_path = pathlib.Path(output)
+        if out_path.name.endswith('.manifest.sgx'):
+            stem = out_path.name[:-len('.manifest.sgx')]
+        elif out_path.name.endswith('.manifest'):
+            stem = out_path.name[:-len('.manifest')]
+        else:
+            stem = out_path.name
+        out_path.with_name(stem + '.pagelist').write_bytes(manifest.page_list_data)
 
     if not sigfile:
         if manifest_file.name.endswith('.manifest'):

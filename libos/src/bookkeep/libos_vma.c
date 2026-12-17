@@ -21,6 +21,7 @@
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_page_cache.h"
+#include "libos_trusted_pages.h"
 #include "libos_tcb.h"
 #include "libos_utils.h"
 #include "libos_vma.h"
@@ -51,6 +52,8 @@ struct libos_vma {
     int flags;
     struct libos_handle* file;
     uint64_t offset; // offset inside `file`, where `begin` starts
+    bool trusted_page; // demand-filled against a trusted file's manifest page list
+    uintptr_t trusted_data_end; // segment data end recorded by the ELF loader, 0 if unset
     union {
         /* If this `vma` is used, it is included in `vma_tree` using this node. */
         struct avl_tree_node tree_node;
@@ -80,7 +83,9 @@ static void copy_vma(struct libos_vma* old_vma, struct libos_vma* new_vma) {
             (void)__atomic_add_fetch(&new_vma->file->inode->num_mmapped, 1, __ATOMIC_RELAXED);
         get_handle(new_vma->file);
     }
-    new_vma->offset = old_vma->offset;
+    new_vma->offset          = old_vma->offset;
+    new_vma->trusted_page    = old_vma->trusted_page;
+    new_vma->trusted_data_end = old_vma->trusted_data_end;
     copy_comment(new_vma, old_vma->comment);
 }
 
@@ -1228,6 +1233,40 @@ out:
     return ret;
 }
 
+int bkeep_vma_mark_trustedpage(void* begin_addr) {
+    int ret;
+
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma((uintptr_t)begin_addr);
+    if (!vma || vma->begin != (uintptr_t)begin_addr) {
+        ret = -ENOENT;
+        goto out;
+    }
+
+    vma->trusted_page = true;
+    ret = 0;
+out:
+    spinlock_unlock(&vma_tree_lock);
+    return ret;
+}
+
+int bkeep_vma_set_trusted_data_end(void* begin_addr, uintptr_t data_end) {
+    int ret;
+
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma((uintptr_t)begin_addr);
+    if (!vma || vma->begin != (uintptr_t)begin_addr || !vma->trusted_page) {
+        ret = -ENOENT;
+        goto out;
+    }
+
+    vma->trusted_data_end = data_end;
+    ret = 0;
+out:
+    spinlock_unlock(&vma_tree_lock);
+    return ret;
+}
+
 static int pal_mem_bkeep_alloc(size_t size, uintptr_t* out_addr) {
     void* addr;
     int ret = bkeep_mmap_any(size, PROT_READ | PROT_WRITE,
@@ -1268,6 +1307,11 @@ static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot
          * page gets the backing file's contents before it is published. */
         *out_prot_flags |= PAL_PROT_FILL_ON_FAULT;
     }
+    if (vma_info.trusted_page) {
+        /* Trusted-page mapping: same fill handshake, against the file's manifest
+         * page list. */
+        *out_prot_flags |= PAL_PROT_FILL_ON_FAULT;
+    }
 
     ret = 0;
 out:
@@ -1284,6 +1328,13 @@ static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr, uintptr_t fill_addr,
     int ret = lookup_vma((void*)addr, &vma_info);
     if (ret < 0)
         return ret;
+
+    if (vma_info.file && vma_info.trusted_page) {
+        ret = trusted_page_fill_page(vma_info.file, &vma_info,
+                                     (uintptr_t)ALLOC_ALIGN_DOWN_PTR(addr), fill_addr,
+                                     page_was_present);
+        goto out;
+    }
 
     if (!vma_info.file || !(vma_info.flags & VMA_PAGECACHE)) {
         /* Not a cache-managed page; the PAL calls us only for VMAs reported with
@@ -1310,6 +1361,8 @@ static void dump_vma(struct libos_vma_info* vma_info, struct libos_vma* vma) {
     vma_info->flags        = vma->flags;
     vma_info->file_offset  = vma->offset;
     vma_info->file         = vma->file;
+    vma_info->trusted_page = vma->trusted_page;
+    vma_info->trusted_data_end = vma->trusted_data_end;
     if (vma_info->file) {
         get_handle(vma_info->file);
     }
@@ -1601,6 +1654,9 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
     if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | VMA_PAGECACHE | MAP_ANONYMOUS | MAP_PRIVATE))
         return false;
 
+    if (vma->trusted_page)
+        return false;
+
     assert(vma->file); /* check above filtered out non-file-backed mappings */
 
     if (!vma->file->inode || vma->file->inode != hdl->inode)
@@ -1714,8 +1770,12 @@ static bool vma_update_valid_end(struct libos_vma* vma, void* _args) {
 
     /* Page-cache-managed VMAs keep their full valid length: their end-of-file boundary
      * is enforced per page by the cache at fill time, so it tracks file growth and
-     * shrinkage dynamically (see `page_cache_refresh_inode`). */
+     * shrinkage dynamically (see `page_cache_refresh_inode`). Trusted-page VMAs are
+     * the same: their boundary is enforced per page at fill time. */
     if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | VMA_PAGECACHE | MAP_ANONYMOUS))
+        return false;
+
+    if (vma->trusted_page)
         return false;
 
     assert(vma->file); /* check above filtered out non-file-backed mappings */
