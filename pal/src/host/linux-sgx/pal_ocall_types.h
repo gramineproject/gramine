@@ -74,6 +74,7 @@ enum {
     OCALL_EDMM_RESTRICT_PAGES_PERM,
     OCALL_EDMM_MODIFY_PAGES_TYPE,
     OCALL_EDMM_REMOVE_PAGES,
+    OCALL_LOAD_PAGE_LIST,
     OCALL_NR,
 };
 
@@ -340,6 +341,11 @@ struct ocall_get_quote {
     sgx_report_t      report;
     char*             quote;
     size_t            quote_len;
+};
+
+struct ocall_load_page_list {
+    char*  data;
+    size_t data_len;
 };
 
 struct ocall_get_qe_targetinfo {

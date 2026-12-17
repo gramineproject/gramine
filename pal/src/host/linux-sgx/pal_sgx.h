@@ -38,6 +38,9 @@ void get_lazy_commit_pages_bitvector_slice(uintptr_t start_addr, size_t page_cou
                                            uint8_t* bitvector);
 int uncommit_pages(uintptr_t start_addr, size_t page_count);
 int uncommit_then_lazy_realloc_pages(uintptr_t start_addr, size_t page_count);
+int mark_lazy_pages_committed(uintptr_t start_addr, size_t page_count);
+int mark_lazy_pages_uncommitted(uintptr_t start_addr, size_t page_count);
+int sgx_edmm_accept_copy_page(uintptr_t addr, uintptr_t src_addr, pal_prot_flags_t prot);
 int maybe_commit_pages(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);
 int commit_lazy_alloc_pages(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);
 int set_committed_pages_permissions(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);

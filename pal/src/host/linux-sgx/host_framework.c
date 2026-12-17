@@ -90,6 +90,62 @@ out:
     return ret;
 }
 
+int retrieve_page_list(char** data, size_t* data_len) {
+    int ret;
+    int fd = -1;
+    char* mmapped = NULL;
+
+    /* The page list sits next to the manifest and the sigstruct, under the same
+     * application name with the `.pagelist` suffix; the signer emits it under this
+     * name and the loader locates it by this convention (no path in the manifest). */
+    char* path = alloc_concat(g_pal_enclave.application_path, -1, ".pagelist", -1);
+    if (!path)
+        return -ENOMEM;
+
+    fd = DO_SYSCALL(open, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        log_error("Cannot open page list file %s", path);
+        ret = fd;
+        goto out;
+    }
+
+    struct stat stat;
+    ret = DO_SYSCALL(fstat, fd, &stat);
+    if (ret < 0)
+        goto out;
+
+    if (stat.st_size <= 0) {
+        log_error("Page list file %s is empty", path);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    mmapped = (char*)DO_SYSCALL(mmap, NULL, ALLOC_ALIGN_UP((size_t)stat.st_size),
+                                PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (IS_PTR_ERR(mmapped)) {
+        log_error("Failed to allocate memory for the page list");
+        mmapped = NULL;
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    ret = read_all(fd, mmapped, (size_t)stat.st_size);
+    if (ret < 0) {
+        DO_SYSCALL(munmap, mmapped, ALLOC_ALIGN_UP((size_t)stat.st_size));
+        mmapped = NULL;
+        goto out;
+    }
+
+    *data     = mmapped;
+    *data_len = (size_t)stat.st_size;
+    ret = 0;
+out:
+    if (fd >= 0)
+        DO_SYSCALL(close, fd);
+    free(path);
+    return ret;
+}
+
 bool is_wrfsbase_supported(void) {
     uint32_t cpuinfo[4];
     cpuid(EXTENDED_FEATURE_FLAGS_LEAF, 0, cpuinfo);

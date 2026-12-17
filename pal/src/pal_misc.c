@@ -12,6 +12,10 @@ int PalSystemTimeQuery(uint64_t* time) {
     return _PalSystemTimeQuery(time);
 }
 
+bool PalLazyPageFillSupported(void) {
+    return _PalLazyPageFillSupported();
+}
+
 int PalRandomBitsRead(void* buffer, size_t size) {
     return _PalRandomBitsRead(buffer, size);
 }
