@@ -187,6 +187,29 @@ static void entry_free_locked(struct page_cache_entry* entry) {
 }
 
 /*
+ * Whether the page at `addr` is currently committed (present) in the enclave.
+ *
+ * A resident entry's page is not necessarily present: the PAL publishes a filled
+ * page only after the fill upcall returns, so a page whose fill is in flight is
+ * still pending, and a page whose publication failed returns to the lazy state,
+ * while in both cases the entry already reads resident. `PalVirtualMemoryProtect`
+ * does not detect this (it silently succeeds on a not-yet-committed page), so
+ * LibOS's own copies to or from such a page would fault inside LibOS. The paths
+ * below that copy between LibOS and a resident page therefore skip pages that
+ * are not currently committed: a page being filled receives its contents from
+ * the backing (a syscall write racing the fill is overlaid by the next sync of
+ * the settled page, and the fill itself zeroes the tail of a partial page at
+ * end of file), and a dirty page whose write-back is skipped keeps its dirty
+ * state so a later write-back retries it. Outside EDMM every page reports
+ * committed, so this is a no-op there and in direct mode.
+ */
+static bool page_cache_page_committed(uintptr_t addr) {
+    uint8_t bits = 0;
+    PalGetLazyCommitPages(addr, PAGE_SIZE, &bits);
+    return !(bits & 0x1);
+}
+
+/*
  * Write back the in-file part of a dirty resident page. Bytes at or beyond the current
  * end of file are never written: like Linux, stores beyond EOF live only in the mapping
  * and are discarded on write-back; the file grows only through write/ftruncate.
@@ -194,6 +217,9 @@ static void entry_free_locked(struct page_cache_entry* entry) {
 static int write_back_page_locked(struct page_cache_entry* entry) {
     if (entry->state != PAGE_CACHE_RESIDENT_DIRTY)
         return 0;
+
+    if (!page_cache_page_committed(entry->addr))
+        return -EAGAIN;
 
     file_off_t file_size = entry->inode->size;
     uint64_t page_start = entry->page_index * PAGE_SIZE;
@@ -522,14 +548,17 @@ void page_cache_refresh_inode(struct libos_inode* inode, size_t new_file_size) {
              * state is kept; `write_back_page_locked` already clamps write-back to the
              * (new) file size, so the zeroed tail never reaches the backing. The
              * zeroing is a LibOS store into a possibly read-only mapping: widen and
-             * restore around it. */
-            pal_prot_flags_t restore_prot;
-            int widened = page_cache_widen_for_store(entry, &restore_prot);
-            if (widened >= 0) {
-                memset((void*)(entry->addr + (new_file_size - page_start)), 0,
-                       page_start + PAGE_SIZE - new_file_size);
-                if (widened > 0)
-                    page_cache_restore_prot(entry, restore_prot);
+             * restore around it. A page that is not currently committed is skipped:
+             * the fill publishes it with the tail already zeroed. */
+            if (page_cache_page_committed(entry->addr)) {
+                pal_prot_flags_t restore_prot;
+                int widened = page_cache_widen_for_store(entry, &restore_prot);
+                if (widened >= 0) {
+                    memset((void*)(entry->addr + (new_file_size - page_start)), 0,
+                           page_start + PAGE_SIZE - new_file_size);
+                    if (widened > 0)
+                        page_cache_restore_prot(entry, restore_prot);
+                }
             }
         }
         entry = next;
@@ -554,7 +583,8 @@ static void sync_resident_pages(struct libos_inode* inode, void* buf, size_t cou
         if (entry->inode == inode && entry->state != PAGE_CACHE_EVICTED) {
             uint64_t page_start = entry->page_index * PAGE_SIZE;
             uint64_t page_end = page_start + PAGE_SIZE;
-            if (page_start < end && begin < page_end) {
+            if (page_start < end && begin < page_end &&
+                    page_cache_page_committed(entry->addr)) {
                 uint64_t from = MAX(begin, page_start);
                 uint64_t to = MIN(end, page_end);
                 if (to_pages) {

@@ -563,7 +563,12 @@ long libos_syscall_msync(unsigned long start, size_t len_orig, int flags) {
         flags |= MS_ASYNC;
     }
 
-    if (!is_user_memory_readable((void*)start, len)) {
+    /* Linux validates the range against the mappings covering it, not against the
+     * current end of file: pages of a mapping that are past the file's size (after
+     * a truncate) are still mapped, they just have nothing to write back
+     * (`msync_range` clamps the write-back to the valid part of each VMA). Checking
+     * the readable (valid) part instead would fail such a range with ENOMEM. */
+    if (!is_in_adjacent_user_vmas_full_range((void*)start, len, /*prot=*/0)) {
         return -ENOMEM;
     }
 

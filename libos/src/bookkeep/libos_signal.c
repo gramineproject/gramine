@@ -369,7 +369,18 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
              * there) is SIGBUS, like on Linux. */
             info.si_signo = SIGBUS;
             info.si_code = BUS_ADRERR;
-        } else if (file && file->type == TYPE_CHROOT) {
+        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
+                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
+            /* Cache-managed mappings keep their full valid length, so the EOF check
+             * below cannot fire for them; the cache knows the file's current size.
+             * This check must precede the file-type check below: a cache-managed
+             * mapping of an encrypted file has a handle of a type listed there, and
+             * that check would misclassify the fault as SIGSEGV. A fault on a page
+             * beyond the current end of file is SIGBUS, like on Linux. */
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_ADRERR;
+        } else if (file && (file->type == TYPE_CHROOT || file->type == TYPE_CHROOT_ENCRYPTED
+                            || file->type == TYPE_TMPFS || file->type == TYPE_SHM)) {
             /* If the mapping exceeds end of a file then return a SIGBUS. */
             uintptr_t eof_in_vma = (uintptr_t)vma_info.addr + vma_info.valid_length;
             if (addr >= eof_in_vma) {
@@ -379,13 +390,6 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
                 info.si_signo = SIGSEGV;
                 info.si_code = SEGV_ACCERR;
             }
-        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
-                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
-            /* Cache-managed mappings keep their full valid length, so the EOF check
-             * above cannot fire for them; the cache knows the file's current size.
-             * A fault on a page beyond it is SIGBUS, like on Linux. */
-            info.si_signo = SIGBUS;
-            info.si_code = BUS_ADRERR;
         } else {
             info.si_signo = SIGSEGV;
             info.si_code = SEGV_ACCERR;

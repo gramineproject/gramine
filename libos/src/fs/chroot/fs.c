@@ -720,7 +720,8 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
         unlock(&hdl->inode->lock);
     }
 
-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
+    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
+                             (uint64_t)actual_pos, (uint64_t)(actual_pos + count));
     return (ssize_t)count;
 }
 

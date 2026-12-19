@@ -336,6 +336,14 @@ struct libos_inode {
     uint64_t num_mmapped;
 
     struct libos_lock lock;
+
+    /* Serializes `refresh_mappings_on_file()` for this inode: refreshing a file's
+     * mappings rewrites their contents and page protections, which must not interleave
+     * with another refresh of the same file (e.g. a `write` reload racing a `truncate`
+     * protection refresh would copy file contents into pages whose writability the
+     * other refresh just revoked). */
+    struct libos_lock refresh_lock;
+
     refcount_t ref_count;
 };
 
