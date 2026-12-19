@@ -41,6 +41,9 @@ struct libos_vma_info {
 /* vma is backed by a file and has been protected as writable, so it has to be checkpointed during
  * migration */
 #define VMA_TAINTED 0x40000000
+/* vma is a lazily allocated, page-cache-managed file mapping (see `libos_page_cache.h`);
+ * set internally by the page cache, never by user input */
+#define VMA_PAGECACHE 0x80000000
 
 int init_vma(void);
 
@@ -102,6 +105,9 @@ int bkeep_mmap_any_aslr(size_t length, int prot, int flags, struct libos_handle*
 
 /* Looks up VMA that starts at `begin_addr` and if found, updates `vma->valid_length`. */
 int bkeep_vma_update_valid_length(void* begin_addr, size_t valid_length);
+
+/* Marks the VMA starting at `begin_addr` as page-cache-managed (`VMA_PAGECACHE`). */
+int bkeep_vma_mark_pagecache(void* begin_addr);
 
 /* Looking up VMA that contains `addr`. If one is found, returns its description in `vma_info`.
  * This function increases ref-count of `vma_info->file` by one (if it is not NULL). */
