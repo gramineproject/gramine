@@ -146,6 +146,15 @@ struct pal_public_state {
     int log_level;               /*!< what log messages to enable */
 
     /*
+     * Trusted-file page list (currently only for Linux-SGX PAL)
+     */
+    const void* trusted_page_list;      /*!< merged binary per-page hash list of all trusted
+                                             files, loaded by the PAL from the `<app>.pagelist`
+                                             file next to the manifest; the LibOS verifies it
+                                             against the root hash in the manifest before use */
+    uint64_t trusted_page_list_size;    /*!< size of `trusted_page_list` in bytes */
+
+    /*
      * Memory layout
      */
     bool disable_aslr;                      /*!< disable ASLR */

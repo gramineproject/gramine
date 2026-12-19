@@ -127,11 +127,17 @@ class TrustedFile:
         graminelibos.ManifestError: on invalid URI values, or when *chroot* is not None and realpath
             is not absolute
     """
-    def __init__(self, uri, sha256=None, *, chroot=None):
+    def __init__(self, uri, sha256=None, page_offset=None, page_count=None, *, chroot=None):
         #: URI of the trusted file
         self.uri = uri
         #: sha256 of the trusted file as str of hex digits, or None if not measured
         self.sha256 = sha256
+        #: offset (in 16-byte entries) of this file's per-page hashes in the merged
+        #: page list, or None if not measured; assigned at manifest expansion time
+        self.page_offset = page_offset
+        #: number of per-page hash entries of this file (one per 4096-byte page),
+        #: or None if not measured
+        self.page_count = page_count
         #: optional chroot, if the file is to be measured in a subdirectory
         self.chroot = pathlib.Path(chroot) if chroot is not None else chroot
 
@@ -160,18 +166,20 @@ class TrustedFile:
             graminelibos.ManifestError: on errors in data
         """
         if isinstance(data, str):
-            uri, sha256 = data, None
+            uri, sha256, page_offset, page_count = data, None, None, None
 
         elif isinstance(data, dict):
             uri, sha256 = data.pop('uri'), data.pop('sha256', None)
+            page_offset = data.pop('page_offset', None)
+            page_count = data.pop('page_count', None)
             if data:
-                # there are some unknown keys left after two .pop()s above
+                # there are some unknown keys left after the .pop()s above
                 raise ManifestError(f'Leftover trusted file items: {data!r}')
 
         else:
             raise ManifestError(f'Unknown trusted file format: {data!r}')
 
-        return cls(uri, sha256, chroot=chroot)
+        return cls(uri, sha256, page_offset, page_count, chroot=chroot)
 
     @classmethod
     def from_realpath(cls, realpath, *, chroot=None):
@@ -208,12 +216,15 @@ class TrustedFile:
         Returns:
             str or dict: To be included as element in ``sgx.trusted_files`` list.
         """
-        if self.sha256 is None:
+        if self.sha256 is None and self.page_count is None:
             return self.uri
-        return {
-            'uri': self.uri,
-            'sha256': self.sha256,
-        }
+        ret = {'uri': self.uri}
+        if self.sha256 is not None:
+            ret['sha256'] = self.sha256
+        if self.page_count is not None:
+            ret['page_offset'] = self.page_offset
+            ret['page_count'] = self.page_count
+        return ret
 
 
     def ensure_hash(self):
@@ -231,6 +242,26 @@ class TrustedFile:
                     sha.update(chunk)
                 self.sha256 = sha.hexdigest()
         return self
+
+    def measure_pages(self):
+        """Computes this file's per-page hashes for the merged page list.
+
+        The hashes have one 16-byte entry per 4096-byte page of the file: the
+        first 128 bits of the SHA-256 of the page's bytes (of the page's actual
+        length for the last page), concatenated in page order. They are computed
+        here, at manifest expansion (packaging/signing) time, so that the LibOS
+        never has to build them at runtime.
+
+        Returns:
+            bytes: the file's page hashes, to be concatenated into the merged
+            page list by the caller
+        """
+        page_size = 4096
+        hashes = bytearray()
+        with open(self.realpath, 'rb') as file:
+            for page in iter(lambda: file.read(page_size), b''):
+                hashes += hashlib.sha256(page).digest()[:16]
+        return bytes(hashes)
 
 
     def expand_directory(self, *, recursive=True, skip_inaccessible=True):
@@ -355,6 +386,11 @@ class Manifest:
         sgx['trusted_files'] = trusted_files
 
         self._manifest = manifest
+        #: binary contents of the merged trusted-file page list (see
+        #: expand_all_trusted_files); written out as the `<app>.pagelist` file
+        #: by the manifest tool and refreshed by the SGX sign tool (whose
+        #: expansion rebuilds the root hash), None until expansion computes it
+        self.page_list_data = None
 
     def __getitem__(self, key):
         return self._manifest[key]
@@ -439,6 +475,29 @@ class Manifest:
 
         for tf in trusted_files.values():
             tf.ensure_hash()
+
+        # Build the one merged page list: every trusted file's per-page hashes,
+        # concatenated in manifest order. Each entry in the rendered manifest
+        # locates its file's segment with `page_offset`/`page_count`, and the
+        # manifest anchors the whole list with its SHA-256 in
+        # `sgx.page_list_sha256`. The list itself is binary and travels in the
+        # `<app>.pagelist` file next to the manifest (see Manifest.page_list_data),
+        # never in the manifest text.
+        page_list = bytearray()
+        offset = 0
+        for tf in trusted_files.values():
+            hashes = tf.measure_pages()
+            tf.page_offset = offset
+            tf.page_count = len(hashes) // 16
+            page_list += hashes
+            offset += tf.page_count
+
+        if page_list:
+            self['sgx']['page_list_sha256'] = hashlib.sha256(bytes(page_list)).hexdigest()
+            self.page_list_data = bytes(page_list)
+        else:
+            self['sgx'].pop('page_list_sha256', None)
+            self.page_list_data = None
 
         self['sgx']['trusted_files'] = [tf.to_manifest() for tf in trusted_files.values()]
         return [tf.realpath for tf in trusted_files.values()]

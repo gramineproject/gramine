@@ -14,6 +14,7 @@
 #include "libos_handle.h"
 #include "libos_internal.h"
 #include "libos_page_cache.h"
+#include "libos_trusted_pages.h"
 #include "libos_table.h"
 #include "libos_vma.h"
 #include "linux_abi/errors.h"
@@ -205,6 +206,10 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
                     page_cache_unmap_range(vma, begin, end);
                 }
 
+                if (vma->trusted_page) {
+                    trusted_page_unmap_range(vma, begin, end);
+                }
+
                 if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
                     BUG();
                 }
@@ -390,6 +395,12 @@ long libos_syscall_munmap(void* _addr, size_t length) {
             /* The msync pass above already wrote back dirty shared pages; forget the
              * cache entries for this range before the pages stop existing. */
             page_cache_unmap_range(vma, begin, end);
+        }
+
+        if (vma->trusted_page) {
+            /* Forget the filled-page records for this range before the pages stop
+             * existing. */
+            trusted_page_unmap_range(vma, begin, end);
         }
 
         void* tmp_vma = NULL;
