@@ -82,7 +82,7 @@ static int read_page_exact(struct libos_handle* file, void* buf, uint64_t offset
         size_t count = size - done;
         int ret = PalStreamRead(file->pal_handle, offset + done, &count, (uint8_t*)buf + done);
         if (ret < 0) {
-            if (ret == -PAL_ERROR_INTERRUPTED || ret == -PAL_ERROR_TRYAGAIN)
+            if (ret == PAL_ERROR_INTERRUPTED || ret == PAL_ERROR_TRYAGAIN)
                 continue;
             return pal_to_unix_errno(ret);
         }
