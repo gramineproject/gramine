@@ -97,7 +97,7 @@ static int read_file_exact(PAL_HANDLE handle, void* buffer, uint64_t offset, siz
         size_t count = remaining;
         int ret = PalStreamRead(handle, offset + buffer_offset, &count, buffer + buffer_offset);
         if (ret < 0) {
-            if (ret == -PAL_ERROR_INTERRUPTED || ret == -PAL_ERROR_TRYAGAIN) {
+            if (ret == PAL_ERROR_INTERRUPTED || ret == PAL_ERROR_TRYAGAIN) {
                 continue;
             }
             return pal_to_unix_errno(ret);
