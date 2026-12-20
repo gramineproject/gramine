@@ -13,6 +13,8 @@
 #include "libos_fs.h"
 #include "libos_handle.h"
 #include "libos_internal.h"
+#include "libos_page_cache.h"
+#include "libos_trusted_pages.h"
 #include "libos_table.h"
 #include "libos_vma.h"
 #include "linux_abi/errors.h"
@@ -91,7 +93,7 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         return -EINVAL;
 
     /* This check is Gramine specific. */
-    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL)) {
+    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL | VMA_PAGECACHE)) {
         return -EINVAL;
     }
 
@@ -142,8 +144,10 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         }
 
         /* ignore MAP_NORESERVE for file-backed mappings as we consider this rare and not worth
-         * optimizing */
-        flags &= ~MAP_NORESERVE;
+         * optimizing -- except for encrypted files when the page cache is active: there,
+         * lazy allocation is the mechanism the cache is built on */
+        if (!(hdl->type == TYPE_CHROOT_ENCRYPTED && page_cache_enabled()))
+            flags &= ~MAP_NORESERVE;
     }
 
 #ifdef MAP_32BIT
@@ -197,6 +201,14 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
                 uintptr_t end = MIN((uintptr_t)vma->addr + vma->length, (uintptr_t)addr + length);
                 /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
                 assert(begin < end);
+
+                if (vma->flags & VMA_PAGECACHE) {
+                    page_cache_unmap_range(vma, begin, end);
+                }
+
+                if (vma->trusted_page) {
+                    trusted_page_unmap_range(vma, begin, end);
+                }
 
                 if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
                     BUG();
@@ -379,6 +391,18 @@ long libos_syscall_munmap(void* _addr, size_t length) {
         /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
         assert(begin < end);
 
+        if (vma->flags & VMA_PAGECACHE) {
+            /* The msync pass above already wrote back dirty shared pages; forget the
+             * cache entries for this range before the pages stop existing. */
+            page_cache_unmap_range(vma, begin, end);
+        }
+
+        if (vma->trusted_page) {
+            /* Forget the filled-page records for this range before the pages stop
+             * existing. */
+            trusted_page_unmap_range(vma, begin, end);
+        }
+
         void* tmp_vma = NULL;
         ret = bkeep_munmap((void*)begin, end - begin, /*is_internal=*/false, &tmp_vma);
         if (ret < 0) {
@@ -539,7 +563,12 @@ long libos_syscall_msync(unsigned long start, size_t len_orig, int flags) {
         flags |= MS_ASYNC;
     }
 
-    if (!is_user_memory_readable((void*)start, len)) {
+    /* Linux validates the range against the mappings covering it, not against the
+     * current end of file: pages of a mapping that are past the file's size (after
+     * a truncate) are still mapped, they just have nothing to write back
+     * (`msync_range` clamps the write-back to the valid part of each VMA). Checking
+     * the readable (valid) part instead would fail such a range with ENOMEM. */
+    if (!is_in_adjacent_user_vmas_full_range((void*)start, len, /*prot=*/0)) {
         return -ENOMEM;
     }
 

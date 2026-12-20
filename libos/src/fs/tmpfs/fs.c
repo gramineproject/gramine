@@ -275,7 +275,8 @@ static ssize_t tmpfs_write(struct libos_handle* hdl, const void* buf, size_t siz
     size_t new_size = inode->size;
     unlock(&inode->lock);
 
-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
+    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
+                             (uint64_t)actual_pos, (uint64_t)(actual_pos + ret));
     return ret;
 }
 
@@ -299,7 +300,8 @@ static int tmpfs_truncate(struct libos_handle* hdl, file_off_t size) {
     hdl->inode->size = size;
     unlock(&hdl->inode->lock);
 
-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
+    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
+                             /*reload_end=*/0);
     return 0;
 }
 

@@ -42,6 +42,14 @@ int load_trusted_file(struct trusted_file* tf, size_t file_size,
                       struct trusted_chunk_hash** out_chunk_hashes);
 int read_and_verify_trusted_file(PAL_HANDLE handle, uint64_t offset, size_t count, uint8_t* buf,
                                  size_t file_size, struct trusted_chunk_hash* chunk_hashes);
+int read_and_verify_trusted_file_pages(PAL_HANDLE handle, uint64_t offset, size_t count,
+                                       uint8_t* buf, size_t file_size,
+                                       struct trusted_chunk_hash* page_hashes);
+bool trusted_file_has_page_list(struct trusted_file* tf);
+const struct trusted_chunk_hash* trusted_file_page_hashes(struct trusted_file* tf,
+                                                          size_t* out_count);
+uint64_t trusted_file_page_offset(struct trusted_file* tf);
+const struct trusted_chunk_hash* trusted_page_list_base(void);
 int register_allowed_file(const char* path);
 int init_trusted_files(void);
 int init_allowed_files(void);
@@ -328,6 +336,14 @@ struct libos_inode {
     uint64_t num_mmapped;
 
     struct libos_lock lock;
+
+    /* Serializes `refresh_mappings_on_file()` for this inode: refreshing a file's
+     * mappings rewrites their contents and page protections, which must not interleave
+     * with another refresh of the same file (e.g. a `write` reload racing a `truncate`
+     * protection refresh would copy file contents into pages whose writability the
+     * other refresh just revoked). */
+    struct libos_lock refresh_lock;
+
     refcount_t ref_count;
 };
 
