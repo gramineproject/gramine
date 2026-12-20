@@ -31,6 +31,15 @@ struct libos_vma_info {
     int flags; // MAP_* and VMA_*
     struct libos_handle* file;
     uint64_t file_offset;
+    /* the mapping is demand-filled per page against a trusted file's manifest page
+     * list (see `libos_trusted_pages.h`); set internally at mmap time, never by
+     * user input (a bool, not a VMA_* flag bit: the flag word has no free bit that
+     * is not a MAP_* value) */
+    bool trusted_page;
+    /* For a trusted-page mapping created by the ELF loader: the end of the segment's
+     * file-backed part. The fill zeroes the rest of the page containing this address
+     * (the loader cannot zero the tail itself, see `execute_loadcmd`). 0 if unset. */
+    uintptr_t trusted_data_end;
     char comment[VMA_COMMENT_LEN];
 };
 
@@ -41,6 +50,9 @@ struct libos_vma_info {
 /* vma is backed by a file and has been protected as writable, so it has to be checkpointed during
  * migration */
 #define VMA_TAINTED 0x40000000
+/* vma is a lazily allocated, page-cache-managed file mapping (see `libos_page_cache.h`);
+ * set internally by the page cache, never by user input */
+#define VMA_PAGECACHE 0x80000000
 
 int init_vma(void);
 
@@ -102,6 +114,16 @@ int bkeep_mmap_any_aslr(size_t length, int prot, int flags, struct libos_handle*
 
 /* Looks up VMA that starts at `begin_addr` and if found, updates `vma->valid_length`. */
 int bkeep_vma_update_valid_length(void* begin_addr, size_t valid_length);
+
+/* Marks the VMA starting at `begin_addr` as page-cache-managed (`VMA_PAGECACHE`). */
+int bkeep_vma_mark_pagecache(void* begin_addr);
+
+/* Marks the VMA starting at `begin_addr` as a trusted-page mapping (`trusted_page`). */
+int bkeep_vma_mark_trustedpage(void* begin_addr);
+/* Records the segment data end on the trusted-page VMA starting at `begin_addr`
+ * (used by the ELF loader). Returns -ENOENT if that VMA is not a trusted-page
+ * mapping. */
+int bkeep_vma_set_trusted_data_end(void* begin_addr, uintptr_t data_end);
 
 /* Looking up VMA that contains `addr`. If one is found, returns its description in `vma_info`.
  * This function increases ref-count of `vma_info->file` by one (if it is not NULL). */

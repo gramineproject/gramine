@@ -15,6 +15,8 @@
 #include "libos_handle.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
+#include "libos_page_cache.h"
+#include "libos_trusted_pages.h"
 #include "libos_signal.h"
 #include "libos_thread.h"
 #include "libos_types.h"
@@ -359,7 +361,15 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
             internal_fault("Internal memory fault with VMA", addr, context);
         }
         struct libos_handle* file = vma_info.file;
-        if (file && file->type == TYPE_CHROOT) {
+        if (file && vma_info.trusted_page &&
+                trusted_page_addr_beyond_eof(file, &vma_info, addr)) {
+            /* Trusted-page mappings keep their full valid length, so the EOF check
+             * below cannot fire for them; the fill enforces the file's size per
+             * page. A fault on a page beyond it (including a fill that failed
+             * there) is SIGBUS, like on Linux. */
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_ADRERR;
+        } else if (file && file->type == TYPE_CHROOT) {
             /* If the mapping exceeds end of a file then return a SIGBUS. */
             uintptr_t eof_in_vma = (uintptr_t)vma_info.addr + vma_info.valid_length;
             if (addr >= eof_in_vma) {
@@ -369,6 +379,13 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
                 info.si_signo = SIGSEGV;
                 info.si_code = SEGV_ACCERR;
             }
+        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
+                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
+            /* Cache-managed mappings keep their full valid length, so the EOF check
+             * above cannot fire for them; the cache knows the file's current size.
+             * A fault on a page beyond it is SIGBUS, like on Linux. */
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_ADRERR;
         } else {
             info.si_signo = SIGSEGV;
             info.si_code = SEGV_ACCERR;

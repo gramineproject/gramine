@@ -11,6 +11,10 @@
 #include "pal_error.h"
 #include "pal_internal.h"
 
+bool _PalLazyPageFillSupported(void) {
+    return false;
+}
+
 int _PalSystemTimeQuery(uint64_t* out_usec) {
     return PAL_ERROR_NOTIMPLEMENTED;
 }
