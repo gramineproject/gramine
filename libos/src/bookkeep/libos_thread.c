@@ -103,6 +103,17 @@ int alloc_thread_libos_stack(struct libos_thread* thread) {
         goto unmap;
     }
 
+    /* Bookkeep the guard page as PROT_NONE too (the user stack in
+     * `allocate_stack` keeps its guard bookkept the same way). The PAL-level
+     * protection alone leaves the VMA reporting the page as readable and
+     * writable; a fault on it then looks like a fault on a valid RW page to
+     * the memory-fault handlers, which on SGX EDMM retry the faulting
+     * instruction forever instead of propagating a stack-overflow fault. */
+    ret = bkeep_mprotect(addr, PAGE_SIZE, PROT_NONE, /*is_internal=*/true);
+    if (ret < 0) {
+        goto unmap;
+    }
+
     thread->libos_stack_bottom = (char*)addr + LIBOS_THREAD_LIBOS_STACK_SIZE;
 
     return 0;
