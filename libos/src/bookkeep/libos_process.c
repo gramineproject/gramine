@@ -16,8 +16,192 @@
 
 typedef bool (*child_cmp_t)(const struct libos_child_process*, unsigned long);
 
-struct libos_process g_process = { .pid = 0 };
+struct libos_process g_init_process = { .pid = 0 };
 struct libos_rwlock g_process_id_lock;
+
+/* Process registry (patch 0005): all live processes of this LibOS instance. */
+static LISTP_TYPE(libos_process) g_process_registry = LISTP_INIT;
+static struct libos_lock g_process_registry_lock;
+static bool g_process_registry_ready = false;
+
+struct libos_process* get_cur_process(void) {
+    struct libos_thread* cur_thread = get_cur_thread();
+    if (cur_thread && cur_thread->process) {
+        return cur_thread->process;
+    }
+    return &g_init_process;
+}
+
+int register_process(struct libos_process* proc) {
+    assert(g_process_registry_ready);
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_process_registry, registry_list) {
+        if (p == proc) {
+            unlock(&g_process_registry_lock);
+            return 0;
+        }
+    }
+    LISTP_ADD(proc, &g_process_registry, registry_list);
+    unlock(&g_process_registry_lock);
+    return 0;
+}
+
+void unregister_process(struct libos_process* proc) {
+    assert(g_process_registry_ready);
+    lock(&g_process_registry_lock);
+    LISTP_DEL(proc, &g_process_registry, registry_list);
+    unlock(&g_process_registry_lock);
+}
+
+struct libos_process* lookup_process_by_pid(IDTYPE pid) {
+    struct libos_process* ret = NULL;
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_process_registry, registry_list) {
+        if (p->pid == pid) {
+            ret = p;
+            break;
+        }
+    }
+    unlock(&g_process_registry_lock);
+    return ret;
+}
+
+/* Exited-process registry (patch 0005): objects of processes that exited in this
+ * instance, kept for the lifetime of the instance (the objects are never freed). */
+static LISTP_TYPE(libos_process) g_exited_process_registry = LISTP_INIT;
+
+void register_exited_process(struct libos_process* proc) {
+    assert(g_process_registry_ready);
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_exited_process_registry, registry_list) {
+        if (p == proc) {
+            unlock(&g_process_registry_lock);
+            return;
+        }
+    }
+    LISTP_ADD(proc, &g_exited_process_registry, registry_list);
+    unlock(&g_process_registry_lock);
+}
+
+struct libos_process* lookup_exited_process_by_pid(IDTYPE pid) {
+    struct libos_process* ret = NULL;
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_exited_process_registry, registry_list) {
+        if (p->pid == pid) {
+            ret = p;
+            break;
+        }
+    }
+    unlock(&g_process_registry_lock);
+    return ret;
+}
+
+struct zombie_scan_ctx {
+    IDTYPE pid;
+    bool found;
+};
+
+static int zombie_scan_cb(struct libos_process* proc, void* arg) {
+    struct zombie_scan_ctx* ctx = arg;
+    lock(&proc->children_lock);
+    struct libos_child_process* zombie;
+    LISTP_FOR_EACH_ENTRY(zombie, &proc->zombies, list) {
+        if (zombie->pid == ctx->pid) {
+            ctx->found = true;
+            break;
+        }
+    }
+    unlock(&proc->children_lock);
+    return ctx->found ? 1 : 0;
+}
+
+bool process_is_unreaped_zombie(IDTYPE pid) {
+    struct zombie_scan_ctx ctx = { .pid = pid, .found = false };
+    for_each_process(zombie_scan_cb, &ctx);
+    return ctx.found;
+}
+
+struct libos_process* lookup_process_by_vmid(IDTYPE vmid) {
+    struct libos_process* ret = NULL;
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_process_registry, registry_list) {
+        if (p->vmid == vmid) {
+            ret = p;
+            break;
+        }
+    }
+    unlock(&g_process_registry_lock);
+    return ret;
+}
+
+int for_each_process(int (*cb)(struct libos_process* proc, void* arg), void* arg) {
+    int ret = 0;
+    lock(&g_process_registry_lock);
+    struct libos_process* p;
+    LISTP_FOR_EACH_ENTRY(p, &g_process_registry, registry_list) {
+        ret = cb(p, arg);
+        if (ret) {
+            break;
+        }
+    }
+    unlock(&g_process_registry_lock);
+    return ret;
+}
+
+struct libos_process* alloc_process_object(void) {
+    struct libos_process* proc = calloc(1, sizeof(*proc));
+    if (!proc) {
+        return NULL;
+    }
+
+    if (!create_lock(&proc->children_lock) || !create_lock(&proc->fs_lock)
+            || !create_lock(&proc->signal_queue_lock) || !create_lock(&proc->brk_lock)) {
+        /* Init-time style failure handling: process creation fails as a whole. */
+        free(proc);
+        return NULL;
+    }
+    spinlock_init(&proc->real_itimer_lock);
+
+    INIT_LISTP(&proc->children);
+    INIT_LISTP(&proc->zombies);
+    INIT_LIST_HEAD(proc, registry_list);
+    INIT_LIST_HEAD(proc, wait_list);
+    proc->wait_queue = NULL;
+    /* default Linux umask */
+    proc->umask = 0022;
+    return proc;
+}
+
+void free_process_object(struct libos_process* proc) {
+    assert(LIST_EMPTY(proc, registry_list));
+    if (lock_created(&proc->children_lock)) {
+        destroy_lock(&proc->children_lock);
+    }
+    if (lock_created(&proc->fs_lock)) {
+        destroy_lock(&proc->fs_lock);
+    }
+    if (lock_created(&proc->signal_queue_lock)) {
+        destroy_lock(&proc->signal_queue_lock);
+    }
+    if (lock_created(&proc->brk_lock)) {
+        destroy_lock(&proc->brk_lock);
+    }
+    if (proc->gate_event) {
+        PalObjectDestroy(proc->gate_event);
+        proc->gate_event = NULL;
+    }
+    if (proc->preempt_event) {
+        PalObjectDestroy(proc->preempt_event);
+        proc->preempt_event = NULL;
+    }
+    free(proc->cmdline);
+    free(proc);
+}
 
 int init_process(void) {
     /* If init_* function fails, then the whole process should die, so we do not need to clean-up
@@ -26,43 +210,56 @@ int init_process(void) {
         return -ENOMEM;
     }
 
-    if (g_process.pid) {
-        /* `g_process` is already initialized, e.g. via checkpointing code. */
+    if (!g_process_registry_ready) {
+        if (!create_lock(&g_process_registry_lock)) {
+            return -ENOMEM;
+        }
+        g_process_registry_ready = true;
+    }
+    INIT_LIST_HEAD(&g_init_process, registry_list);
+    INIT_LIST_HEAD(&g_init_process, wait_list);
+    if (register_process(&g_init_process) < 0) {
+        return -ENOMEM;
+    }
+
+    if (g_init_process.pid) {
+        /* `g_init_process` is already initialized, e.g. via checkpointing code. */
         return 0;
     }
 
-    if (!create_lock(&g_process.children_lock)) {
+    if (!create_lock(&g_init_process.children_lock)) {
         return -ENOMEM;
     }
-    if (!create_lock(&g_process.fs_lock)) {
+    if (!create_lock(&g_init_process.fs_lock)) {
         return -ENOMEM;
     }
+    spinlock_init(&g_init_process.real_itimer_lock);
 
     /* `pid` and `pgid` are initialized together with the first thread. */
-    g_process.ppid = 0;
+    g_init_process.ppid = 0;
 
-    g_process.sid = 0;
+    g_init_process.sid = 0;
 
-    INIT_LISTP(&g_process.children);
-    INIT_LISTP(&g_process.zombies);
+    INIT_LISTP(&g_init_process.children);
+    INIT_LISTP(&g_init_process.zombies);
 
-    g_process.wait_queue = NULL;
+    g_init_process.wait_queue = NULL;
 
     /* default Linux umask */
-    g_process.umask = 0022;
+    g_init_process.umask = 0022;
 
     lock(&g_dcache_lock);
     /* Temporarily set `root` to `g_dentry_root`. It will be updated if necessary in
      * `init_mount_root`. */
-    g_process.root = g_dentry_root;
-    get_dentry(g_process.root);
+    g_init_process.root = g_dentry_root;
+    get_dentry(g_init_process.root);
     /* Temporarily set `cwd` to `g_dentry_root`. It will be updated if necessary in `init_mount`. */
-    g_process.cwd = g_dentry_root;
-    get_dentry(g_process.cwd);
+    g_init_process.cwd = g_dentry_root;
+    get_dentry(g_init_process.cwd);
     unlock(&g_dcache_lock);
 
-    /* `g_process.exec` will be initialized later on (in `init_important_handles`). */
-    g_process.exec = NULL;
+    /* `g_init_process.exec` will be initialized later on (in `init_important_handles`). */
+    g_init_process.exec = NULL;
 
     return 0;
 }
@@ -128,54 +325,80 @@ static bool cmp_child_by_pid(const struct libos_child_process* child, unsigned l
     return child->pid == pid;
 }
 
-static bool mark_child_exited(child_cmp_t child_cmp, unsigned long arg, IDTYPE child_uid,
-                              int exit_code, int signal) {
+static bool mark_child_exited_in(struct libos_process* parent, child_cmp_t child_cmp,
+                                 unsigned long arg, IDTYPE child_uid, int exit_code,
+                                 int signal) {
     bool ret = false;
     int parent_signal = 0;
     IDTYPE child_pid = 0;
     struct libos_thread_queue* wait_queue = NULL;
+    bool parent_is_current = parent == get_cur_process();
 
-    lock(&g_process.children_lock);
+    lock(&parent->children_lock);
 
     struct libos_child_process* child = NULL;
     struct libos_child_process* tmp = NULL;
-    LISTP_FOR_EACH_ENTRY_SAFE(child, tmp, &g_process.children, list) {
+    LISTP_FOR_EACH_ENTRY_SAFE(child, tmp, &parent->children, list) {
         if (child_cmp(child, arg)) {
             child->exit_code = exit_code;
             child->term_signal = signal;
             child->uid = child_uid;
 
-            LISTP_DEL(child, &g_process.children, list);
+            LISTP_DEL(child, &parent->children, list);
             /* TODO: if SIGCHLD is ignored or has SA_NOCLDWAIT flag set, then the child should not
              * become a zombie. */
-            LISTP_ADD(child, &g_process.zombies, list);
+            LISTP_ADD(child, &parent->zombies, list);
 
             parent_signal = child->child_termination_signal;
             child_pid = child->pid;
 
-            wait_queue = g_process.wait_queue;
-            g_process.wait_queue = NULL;
+            wait_queue = parent->wait_queue;
+            parent->wait_queue = NULL;
 
             ret = true;
             break;
         }
     }
 
-    /* We send signal to our process while still holding the lock, so that no thread is able to
-     * see 0 pending signals but still get an exited child info. */
+    /* We send signal to the parent process while still holding the lock, so that no thread is
+     * able to see 0 pending signals but still get an exited child info. */
     if (parent_signal) {
         siginfo_t info = {0};
         info.si_signo = parent_signal;
         info.si_pid = child_pid;
         info.si_uid = child_uid;
         fill_siginfo_code_and_status(&info, signal, exit_code);
-        int x = kill_current_proc(&info);
+        int x;
+        if (parent_is_current) {
+            x = kill_current_proc(&info);
+        } else {
+            /* The parent is not running: appending to its signal queue (LibOS data) is
+             * safe, delivery happens when the parent becomes active (patch 0005). */
+            x = append_process_signal_to(parent, &info);
+        }
         if (x < 0) {
             log_error("Sending child death signal failed: %d!", x);
         }
     }
 
-    unlock(&g_process.children_lock);
+    if (wait_queue && !parent_is_current) {
+        /* The waiters must not be woken while their process is inactive: on wakeup they
+         * would complete `wait4`/`waitid` and write results into the execution window,
+         * which currently holds another process's image. Defer the wakeup; the
+         * scheduler processes `deferred_wait_queue` when the parent becomes active. */
+        if (parent->deferred_wait_queue) {
+            struct libos_thread_queue* tail = parent->deferred_wait_queue;
+            while (tail->next) {
+                tail = tail->next;
+            }
+            tail->next = wait_queue;
+        } else {
+            parent->deferred_wait_queue = wait_queue;
+        }
+        wait_queue = NULL;
+    }
+
+    unlock(&parent->children_lock);
 
     while (wait_queue) {
         struct libos_thread_queue* next = wait_queue->next;
@@ -195,11 +418,19 @@ static bool mark_child_exited(child_cmp_t child_cmp, unsigned long arg, IDTYPE c
 }
 
 bool mark_child_exited_by_vmid(IDTYPE vmid, IDTYPE child_uid, int exit_code, int signal) {
-    return mark_child_exited(cmp_child_by_vmid, (unsigned long)vmid, child_uid, exit_code, signal);
+    return mark_child_exited_in(get_cur_process(), cmp_child_by_vmid, (unsigned long)vmid,
+                                child_uid, exit_code, signal);
 }
 
 bool mark_child_exited_by_pid(IDTYPE pid, IDTYPE child_uid, int exit_code, int signal) {
-    return mark_child_exited(cmp_child_by_pid, (unsigned long)pid, child_uid, exit_code, signal);
+    return mark_child_exited_in(get_cur_process(), cmp_child_by_pid, (unsigned long)pid,
+                                child_uid, exit_code, signal);
+}
+
+bool mark_child_exited_in_process(struct libos_process* parent, IDTYPE pid, IDTYPE child_uid,
+                                  int exit_code, int signal) {
+    return mark_child_exited_in(parent, cmp_child_by_pid, (unsigned long)pid, child_uid,
+                                exit_code, signal);
 }
 
 bool is_zombie_process(IDTYPE pid) {
@@ -326,7 +557,6 @@ BEGIN_RS_FUNC(process_description) {
         destroy_lock(&process->fs_lock);
         return -ENOMEM;
     }
-
     /* We never checkpoint any thread wait queues, since after clone/execve there is only one thread
      * and by definition it is not waiting. */
     process->wait_queue = NULL;

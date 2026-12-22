@@ -9,6 +9,7 @@
 
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_signal.h"
@@ -188,7 +189,19 @@ static long do_poll(struct pollfd* fds, size_t fds_len, uint64_t* timeout_us) {
     }
 
     pal_wait_flags_t* ret_events = pal_events + fds_len;
+    /* Patch 0005: a poll-family wait that can actually block participates in
+     * the in-enclave scheduler accounting, like the other blocking waits;
+     * a zero timeout (which includes the already-have-events case forced
+     * above) never blocks and is not accounted. The gate is re-checked
+     * before the results are written back to user memory. */
+    bool inproc_account = inproc_is_enabled() && (!timeout_us || *timeout_us);
+    if (inproc_account)
+        inproc_thread_blocked();
     ret = PalStreamsWaitEvents(fds_len, pal_handles, pal_events, ret_events, timeout_us);
+    if (inproc_account) {
+        inproc_thread_unblocked();
+        inproc_gate_wait();
+    }
     if (ret < 0) {
         ret = pal_to_unix_errno(ret);
         if (ret == -EAGAIN) {

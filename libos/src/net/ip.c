@@ -10,6 +10,7 @@
  */
 
 #include "libos_fs.h"
+#include "libos_inproc.h"
 #include "libos_socket.h"
 #include "linux_socket.h"
 #include "pal.h"
@@ -168,8 +169,28 @@ static int accept(struct libos_handle* handle, bool is_nonblocking,
     PAL_HANDLE client_pal_handle;
     struct pal_socket_addr pal_ip_addr = { 0 };
     struct pal_socket_addr pal_local_ip_addr = { 0 };
-    int ret = PalSocketAccept(handle->info.sock.pal_handle, is_nonblocking ? PAL_OPTION_NONBLOCK : 0,
+    int ret;
+    if (inproc_is_enabled() && !is_nonblocking) {
+        /* Patch 0005: a blocking accept must not park this process inside the
+         * PAL while a peer in-enclave process is the one connecting; wait for
+         * readiness under the scheduler accounting, then accept
+         * nonblocking (same shape as the unix accept fix). */
+        while (true) {
+            int wret = inproc_wait_stream(handle->info.sock.pal_handle, PAL_WAIT_READ, /*key=*/NULL);
+            if (wret < 0) {
+                return wret;
+            }
+            ret = PalSocketAccept(handle->info.sock.pal_handle, PAL_OPTION_NONBLOCK,
+                                  &client_pal_handle, &pal_ip_addr, &pal_local_ip_addr);
+            if (ret != PAL_ERROR_TRYAGAIN) {
+                break;
+            }
+        }
+    } else {
+        ret = PalSocketAccept(handle->info.sock.pal_handle,
+                              is_nonblocking ? PAL_OPTION_NONBLOCK : 0,
                               &client_pal_handle, &pal_ip_addr, &pal_local_ip_addr);
+    }
     if (ret < 0) {
         return pal_to_unix_errno(ret);
     }
@@ -208,6 +229,38 @@ static int accept(struct libos_handle* handle, bool is_nonblocking,
     return 0;
 }
 
+/* Patch 0005 (bug 19): completion wait for a connect started on a temporarily
+ * nonblocking PAL handle. Waits under the scheduler accounting until the PAL
+ * handle reports the attempt resolved, then reads the verdict from a zero
+ * timeout probe: an error event is the failure a blocking connect reports
+ * (for IP sockets the refusal class, mirroring
+ * `check_connect_inprogress_on_poll`); writable is success; a hang-up with no
+ * writable report is a failure, while a hang-up on a writable socket is a
+ * completed connect whose peer already closed (the close surfaces on the
+ * first read, as on Linux). Returns 0 or a negative errno. */
+static int ip_connect_wait_completion(struct libos_sock_handle* sock) {
+    while (true) {
+        int wret = inproc_wait_stream(sock->pal_handle, PAL_WAIT_WRITE, /*key=*/NULL);
+        if (wret < 0) {
+            return wret;
+        }
+        pal_wait_flags_t events     = PAL_WAIT_READ | PAL_WAIT_WRITE;
+        pal_wait_flags_t ret_events = 0;
+        uint64_t timeout_us         = 0;
+        int pret = PalStreamsWaitEvents(1, &sock->pal_handle, &events, &ret_events,
+                                        &timeout_us);
+        if (pret == 0) {
+            if (ret_events & PAL_WAIT_ERROR)
+                return -ECONNREFUSED;
+            if (ret_events & PAL_WAIT_WRITE)
+                return 0;
+            if (ret_events & PAL_WAIT_HANG_UP)
+                return -ECONNREFUSED;
+        }
+        /* Not resolved yet: keep waiting. */
+    }
+}
+
 static int connect(struct libos_handle* handle, void* addr, size_t addrlen, bool* out_inprogress) {
     struct libos_sock_handle* sock = &handle->info.sock;
     assert(locked(&sock->lock));
@@ -221,8 +274,41 @@ static int connect(struct libos_handle* handle, void* addr, size_t addrlen, bool
     linux_to_pal_sockaddr(addr, &pal_remote_addr);
     struct pal_socket_addr pal_local_addr;
 
+    /* Patch 0005 (bug 19): a blocking connect must not park this process
+     * inside the PAL while the handshake waits on a peer in-enclave process
+     * (or a slow network peer); run it on a temporarily nonblocking PAL
+     * handle and wait for completion under the scheduler accounting, then
+     * restore the PAL handle's blocking form. If the attribute toggle is
+     * unavailable, the stock blocking call below runs unchanged. */
+    bool via_inproc = false;
+    if (inproc_is_enabled() && !(handle->flags & O_NONBLOCK)) {
+        PAL_STREAM_ATTR attr;
+        if (PalStreamAttributesQueryByHandle(sock->pal_handle, &attr) == 0) {
+            attr.nonblocking = true;
+            if (PalStreamAttributesSetByHandle(sock->pal_handle, &attr) == 0)
+                via_inproc = true;
+        }
+    }
+
     bool inprogress;
     ret = PalSocketConnect(sock->pal_handle, &pal_remote_addr, &pal_local_addr, &inprogress);
+    if (via_inproc) {
+        int wret = 0;
+        if (ret == 0 && inprogress) {
+            wret = ip_connect_wait_completion(sock);
+            if (wret == 0)
+                inprogress = false;
+        }
+        PAL_STREAM_ATTR attr;
+        if (PalStreamAttributesQueryByHandle(sock->pal_handle, &attr) == 0) {
+            attr.nonblocking = false;
+            (void)PalStreamAttributesSetByHandle(sock->pal_handle, &attr);
+        }
+        if (wret < 0) {
+            /* The completion wait returns a negative errno, not a PAL error. */
+            return wret;
+        }
+    }
     if (ret < 0) {
         return ret == PAL_ERROR_CONNFAILED ? -ECONNREFUSED : pal_to_unix_errno(ret);
     }
@@ -747,8 +833,32 @@ static int send(struct libos_handle* handle, struct iovec* iov, size_t iov_len, 
         linux_to_pal_sockaddr(addr, &pal_ip_addr);
     }
 
-    int ret = PalSocketSend(sock->pal_handle, iov, iov_len, out_size, addr ? &pal_ip_addr : NULL,
-                            force_nonblocking);
+    int ret;
+    if (inproc_is_enabled() && !force_nonblocking) {
+        /* Patch 0005: same readiness-then-nonblocking shape as `accept`
+         * above; a send that transfers bytes returns its count as before,
+         * only a nothing-sent TRYAGAIN retries. */
+        while (true) {
+            int wret = inproc_wait_stream(sock->pal_handle, PAL_WAIT_WRITE, /*key=*/NULL);
+            if (wret < 0) {
+                return wret;
+            }
+            for (size_t i = 0; i < iov_len; i++)
+                inproc_prepare_pal_buffer(iov[i].iov_base, iov[i].iov_len,
+                                          /*writable=*/false);
+            ret = PalSocketSend(sock->pal_handle, iov, iov_len, out_size,
+                                addr ? &pal_ip_addr : NULL, /*force_nonblocking=*/true);
+            if (ret != PAL_ERROR_TRYAGAIN) {
+                break;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < iov_len; i++)
+            inproc_prepare_pal_buffer(iov[i].iov_base, iov[i].iov_len,
+                                      /*writable=*/false);
+        ret = PalSocketSend(sock->pal_handle, iov, iov_len, out_size,
+                            addr ? &pal_ip_addr : NULL, force_nonblocking);
+    }
     ret = (ret == PAL_ERROR_TOOLONG) ? -EMSGSIZE : pal_to_unix_errno(ret);
     return ret;
 }
@@ -771,8 +881,30 @@ static int recv(struct libos_handle* handle, struct iovec* iov, size_t iov_len, 
     }
 
     struct pal_socket_addr pal_ip_addr;
-    int ret = PalSocketRecv(handle->info.sock.pal_handle, iov, iov_len, out_total_size,
+    int ret;
+    if (inproc_is_enabled() && !force_nonblocking) {
+        /* Patch 0005: same readiness-then-nonblocking shape as `accept`. */
+        while (true) {
+            int wret = inproc_wait_stream(handle->info.sock.pal_handle, PAL_WAIT_READ, /*key=*/NULL);
+            if (wret < 0) {
+                return wret;
+            }
+            for (size_t i = 0; i < iov_len; i++)
+                inproc_prepare_pal_buffer(iov[i].iov_base, iov[i].iov_len,
+                                          /*writable=*/true);
+            ret = PalSocketRecv(handle->info.sock.pal_handle, iov, iov_len, out_total_size,
+                                addr ? &pal_ip_addr : NULL, /*force_nonblocking=*/true);
+            if (ret != PAL_ERROR_TRYAGAIN) {
+                break;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < iov_len; i++)
+            inproc_prepare_pal_buffer(iov[i].iov_base, iov[i].iov_len,
+                                      /*writable=*/true);
+        ret = PalSocketRecv(handle->info.sock.pal_handle, iov, iov_len, out_total_size,
                             addr ? &pal_ip_addr : NULL, force_nonblocking);
+    }
     if (ret < 0) {
         return pal_to_unix_errno(ret);
     }

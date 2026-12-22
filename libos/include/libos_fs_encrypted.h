@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 
+#include "libos_lock.h"
 #include "libos_types.h"
 #include "list.h"
 #include "pal.h"
@@ -43,13 +44,19 @@ struct libos_encrypted_files_key {
  * Represents a specific encrypted file. The file is open as long as `use_count` is greater than 0.
  * Note that the file can be open and closed multiple times before it's destroyed.
  *
- * Operations on a single `libos_encrypted_file` are NOT thread-safe, it is intended to be protected
- * by a lock.
+ * The protected-files context (`pf`) is NOT thread-safe: every operation on it must be
+ * serialized. The operation wrappers in libos_fs_encrypted.c take `lock` around their
+ * protected-files calls, so all callers are serialized on the file itself, whether or not
+ * they hold any other lock (in particular, the page cache operates on files without
+ * holding the inode lock).
  */
 struct libos_encrypted_file {
     size_t use_count;
     char* uri;
     struct libos_encrypted_files_key* key;
+
+    /* Serializes operations on `pf` (see the note above). */
+    struct libos_lock lock;
 
     /* `pf` and `pal_handle` are non-null as long as `use_count` is greater than 0 */
     pf_context_t* pf;

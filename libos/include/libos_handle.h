@@ -96,6 +96,12 @@ struct libos_sock_handle {
     struct libos_lock recv_lock;
     /* This field is only used by UNIX sockets. */
     size_t force_nonblocking_users_count;
+    /* SCM_RIGHTS transfer-queue key token for socketpairs (patch 0005): both
+     * endpoints of a pair carry the same random nonzero token, since their
+     * addresses are deliberately not meaningful. Zero for other sockets,
+     * whose transfer queue is keyed by the bound address. Only used when
+     * in-enclave multi-process support is enabled. */
+    uint64_t inproc_scm_token;
     uint64_t sendtimeout_us;
     uint64_t receivetimeout_us;
     unsigned int last_error;
@@ -283,6 +289,9 @@ struct libos_handle* get_fd_handle(uint32_t fd, int* flags, struct libos_handle_
  * Uses the lowest, non-negative available number for the new fd.
  */
 int set_new_fd_handle(struct libos_handle* hdl, int fd_flags, struct libos_handle_map* map);
+/* Sets or clears FD_CLOEXEC on `fd` in the current thread's handle map
+ * (the `F_SETFD` operation on one flag). Returns 0 or -EBADF. */
+int set_fd_cloexec(uint32_t fd, bool on);
 int set_new_fd_handle_by_fd(uint32_t fd, struct libos_handle* hdl, int fd_flags,
                             struct libos_handle_map* map);
 int set_new_fd_handle_above_fd(uint32_t fd, struct libos_handle* hdl, int fd_flags,

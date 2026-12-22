@@ -8,6 +8,7 @@
 
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "linux_abi/errors.h"
@@ -54,7 +55,17 @@ static void eventfd_dummy_host_write(struct libos_handle* hdl) {
 static void eventfd_dummy_host_wait(struct libos_handle* hdl) {
     pal_wait_flags_t wait_for_events = PAL_WAIT_READ;
     pal_wait_flags_t ret_events = 0;
+    /* Patch 0005: this wait blocks until the dummy host eventfd is written;
+     * it participates in the in-enclave scheduler accounting like the other
+     * blocking waits, and the gate is re-checked before the caller touches
+     * the (LibOS-internal) counter again. */
+    if (inproc_is_enabled())
+        inproc_thread_blocked();
     int ret = PalStreamsWaitEvents(1, &hdl->pal_handle, &wait_for_events, &ret_events, NULL);
+    if (inproc_is_enabled()) {
+        inproc_thread_unblocked();
+        inproc_gate_wait();
+    }
     if (ret < 0 && ret != PAL_ERROR_INTERRUPTED) {
         BUG();
     }
@@ -69,7 +80,20 @@ static ssize_t eventfd_read(struct libos_handle* hdl, void* buf, size_t count, f
 
     if (g_eventfd_passthrough_mode) {
         /* passthrough-to-host mode */
+        if (inproc_is_enabled() && !(hdl->flags & O_NONBLOCK)) {
+            /* Patch 0005: the host read below can block inside the PAL;
+             * wait for readiness under the scheduler accounting first. */
+            int wret = inproc_wait_stream(hdl->pal_handle, PAL_WAIT_READ, /*key=*/NULL);
+            if (wret < 0)
+                return wret;
+        }
+        inproc_prepare_pal_buffer(buf, count, /*writable=*/true);
         int ret = PalStreamRead(hdl->pal_handle, /*offset=*/0, &count, buf);
+        if (!ret && count > 0)
+            /* A successful read drains the counter: a release event
+             * for this handle's write waiters (patch 0005,
+             * release-order stamping). */
+            inproc_stream_released(hdl->pal_handle, /*key=*/NULL, PAL_WAIT_WRITE);
         if (!ret && count != sizeof(uint64_t)) {
             /* successful read must return 8 bytes, otherwise it's an attack or host malfunction */
             return -EPERM;
@@ -147,7 +171,19 @@ static ssize_t eventfd_write(struct libos_handle* hdl, const void* buf, size_t c
 
     if (g_eventfd_passthrough_mode) {
         /* passthrough-to-host mode */
+        if (inproc_is_enabled() && !(hdl->flags & O_NONBLOCK)) {
+            /* Patch 0005: same accounting as the read path above. */
+            int wret = inproc_wait_stream(hdl->pal_handle, PAL_WAIT_WRITE, /*key=*/NULL);
+            if (wret < 0)
+                return wret;
+        }
+        inproc_prepare_pal_buffer(buf, count, /*writable=*/false);
         int ret = PalStreamWrite(hdl->pal_handle, /*offset=*/0, &count, (void*)buf);
+        if (!ret && count > 0)
+            /* A successful write raises the counter: the release
+             * event for this handle's read waiters (patch 0005,
+             * release-order stamping). */
+            inproc_stream_released(hdl->pal_handle, /*key=*/NULL, PAL_WAIT_READ);
         if (!ret && count != sizeof(uint64_t)) {
             /* successful write must return 8 bytes, otherwise it's an attack or host malfunction */
             return -EPERM;

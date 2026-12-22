@@ -25,6 +25,17 @@ int init_random(void) {
     return 0;
 }
 
+bool _PalLazyPageFillSupported(void) {
+    /* The Linux PAL cannot intercept faults on lazily allocated pages: the host
+     * kernel completes them (with zero pages) itself. */
+    return false;
+}
+
+bool _PalPageProtectSupported(void) {
+    /* The Linux PAL implements `PalVirtualMemoryProtect` with a real `mprotect`. */
+    return true;
+}
+
 int _PalSystemTimeQuery(uint64_t* out_usec) {
     struct timespec time;
     int ret;

@@ -78,11 +78,15 @@ int64_t install_async_event(PAL_HANDLE object, uint64_t time_us,
 
     if (callback != &cleanup_thread && !object) {
         /* This is alarm() or setitimer() emulation, treat both according to
-         * alarm() syscall semantics: cancel any pending alarm/timer. */
+         * alarm() syscall semantics: cancel any pending alarm/timer. Patch
+         * 0005: alarm/timer events carry their owning process as `arg`, and
+         * only that process's events are cancelled and measured here; with a
+         * single process in the instance the `arg` always matches, exactly
+         * as before. */
         struct async_event* tmp;
         struct async_event* n;
         LISTP_FOR_EACH_ENTRY_SAFE(tmp, n, &async_list, list) {
-            if (tmp->expire_time_us) {
+            if (tmp->expire_time_us && tmp->arg == arg) {
                 /* this is a pending alarm/timer, cancel it and save its expiration time */
                 if (max_prev_expire_time_us < tmp->expire_time_us)
                     max_prev_expire_time_us = tmp->expire_time_us;

@@ -17,8 +17,10 @@
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
+#include "libos_trusted_pages.h"
 #include "libos_utils.h"
 #include "libos_vma.h"
 #include "linux_abi/errors.h"
@@ -66,7 +68,34 @@ struct chroot_inode_data {
 
     /* used only if `prot_kind == FILE_PROTECTION_KIND_TRUSTED`: array of hashes over file chunks */
     struct trusted_chunk_hash* chunk_hashes;
+
+    /* used only if `prot_kind == FILE_PROTECTION_KIND_TRUSTED` and the file is served
+     * by per-page manifest loading: the base of this file's segment in the resident
+     * merged page list (borrowed, never freed here; the list outlives all inodes)
+     * and its entry count. `page_offset` is the segment's offset in the list, kept
+     * so that a checkpoint restore can re-derive the base from the list handed over
+     * by the PAL in the new process. NULL when the file uses the chunk table. */
+    struct trusted_chunk_hash* page_hashes;
+    uint64_t page_offset;
+    size_t page_count;
 };
+
+bool chroot_inode_uses_pagelist(struct libos_inode* inode) {
+    if (!inode || !inode->data)
+        return false;
+    return ((struct chroot_inode_data*)inode->data)->page_hashes != NULL;
+}
+
+const struct trusted_chunk_hash* chroot_inode_page_hashes(struct libos_inode* inode,
+                                                          size_t* out_count) {
+    if (!inode || !inode->data) {
+        *out_count = 0;
+        return NULL;
+    }
+    struct chroot_inode_data* data = inode->data;
+    *out_count = data->page_count;
+    return data->page_hashes;
+}
 
 static bool is_allowed_from_inode_data(struct libos_inode* inode) {
     assert(inode->data);
@@ -161,6 +190,30 @@ static int setup_inode_data(mode_t type, const char* uri, size_t file_size,
 
     struct trusted_file* tf = get_trusted_file(strip_prefix(uri));
     if (tf) {
+        if (trusted_pagelist_supported() && trusted_file_has_page_list(tf)) {
+            /* Per-page manifest loading: hang the base of this file's segment of
+             * the resident merged page list on the inode and read nothing of the
+             * file here. The segment is first checked against the file: a page
+             * count that does not match the file's size means the file does not
+             * correspond to its list and is refused at load time. */
+            size_t list_count;
+            const struct trusted_chunk_hash* list = trusted_file_page_hashes(tf, &list_count);
+            if (list_count != (file_size + PAGE_SIZE - 1) / PAGE_SIZE) {
+                log_error("Page hash list of trusted file '%s' covers %zu pages, but the file "
+                          "has %zu pages", strip_prefix(uri), list_count,
+                          (file_size + PAGE_SIZE - 1) / PAGE_SIZE);
+                free(data);
+                return -EPERM;
+            }
+            if (list_count > 0)
+                data->page_hashes = (struct trusted_chunk_hash*)list;
+            data->page_offset = trusted_file_page_offset(tf);
+            data->page_count = list_count;
+            data->prot_kind = FILE_PROTECTION_KIND_TRUSTED;
+            inode->data = data;
+            return 0;
+        }
+
         struct trusted_chunk_hash* out_chunk_hashes;
         int ret = load_trusted_file(tf, file_size, &out_chunk_hashes);
         if (ret < 0) {
@@ -184,6 +237,7 @@ static void chroot_idrop(struct libos_inode* inode) {
     if (inode->data) {
         struct chroot_inode_data* data = inode->data;
         free(data->chunk_hashes);
+        /* `data->page_hashes` borrows the resident merged page list; never freed */
         free(data);
     }
 }
@@ -199,8 +253,11 @@ static int chroot_icheckpoint(struct libos_inode* inode, void** out_data, size_t
 
     struct chroot_inode_data* idata = inode->data;
 
+    /* A page-list segment is not copied into the checkpoint: the inode's
+     * `page_offset` and `page_count` (part of `idata`) fully locate it, and the
+     * restore side re-derives the segment base from its own resident list. */
     size_t chunk_hashes_size = 0;
-    if (idata->prot_kind == FILE_PROTECTION_KIND_TRUSTED)
+    if (idata->prot_kind == FILE_PROTECTION_KIND_TRUSTED && !idata->page_hashes)
         chunk_hashes_size = get_chunk_hashes_size(inode->size);
 
     struct chroot_checkpoint* cp;
@@ -227,16 +284,30 @@ static int chroot_irestore(struct libos_inode* inode, void* data) {
         return -ENOMEM;
 
     memcpy(idata, cp->data, sizeof(*idata));
-    if (idata->prot_kind == FILE_PROTECTION_KIND_TRUSTED) {
+    if (idata->prot_kind == FILE_PROTECTION_KIND_TRUSTED && idata->page_count > 0) {
+        /* Page-list inode: the serialized `page_hashes` pointer belongs to the old
+         * process; re-derive the segment base from this process's resident list.
+         * (The list base is handed over by the PAL before LibOS initialization,
+         * so it is already valid during checkpoint restore.) */
+        idata->page_hashes = (struct trusted_chunk_hash*)trusted_page_list_base()
+                             + idata->page_offset;
+        idata->chunk_hashes = NULL;
+    } else if (idata->prot_kind == FILE_PROTECTION_KIND_TRUSTED) {
         size_t chunk_hashes_size = cp->size - sizeof(*idata);
-        idata->chunk_hashes = malloc(chunk_hashes_size);
-        if (!idata->chunk_hashes) {
-            free(idata);
-            return -ENOMEM;
+        if (chunk_hashes_size) {
+            idata->chunk_hashes = malloc(chunk_hashes_size);
+            if (!idata->chunk_hashes) {
+                free(idata);
+                return -ENOMEM;
+            }
+            memcpy(idata->chunk_hashes, cp->data + sizeof(*idata), chunk_hashes_size);
+        } else {
+            idata->chunk_hashes = NULL;
         }
-        memcpy(idata->chunk_hashes, cp->data + sizeof(*idata), chunk_hashes_size);
+        idata->page_hashes = NULL;
     } else {
         idata->chunk_hashes = NULL;
+        idata->page_hashes = NULL;
     }
 
     inode->data = idata;
@@ -597,12 +668,18 @@ static ssize_t chroot_read(struct libos_handle* hdl, void* buf, size_t count, fi
 
     if (is_trusted_from_inode_data(hdl->inode)) {
         struct chroot_inode_data* data = hdl->inode->data;
-        ret = read_and_verify_trusted_file(hdl->pal_handle, offset, count, buf,
-                                           hdl->inode->size, data->chunk_hashes);
+        if (data->page_hashes) {
+            ret = read_and_verify_trusted_file_pages(hdl->pal_handle, offset, count, buf,
+                                                     hdl->inode->size, data->page_hashes);
+        } else {
+            ret = read_and_verify_trusted_file(hdl->pal_handle, offset, count, buf,
+                                               hdl->inode->size, data->chunk_hashes);
+        }
         if (ret < 0)
             return ret;
         count = MIN(end, (uint64_t)hdl->inode->size) - offset;
     } else {
+        inproc_prepare_pal_buffer(buf, count, /*writable=*/true);
         ret = PalStreamRead(hdl->pal_handle, offset, &count, buf);
         if (ret < 0)
             return pal_to_unix_errno(ret);
@@ -629,6 +706,7 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
         actual_pos = hdl->inode->size;
     unlock(&hdl->inode->lock);
 
+    inproc_prepare_pal_buffer(buf, count, /*writable=*/false);
     int ret = PalStreamWrite(hdl->pal_handle, actual_pos, &count, (void*)buf);
     if (ret < 0) {
         return pal_to_unix_errno(ret);
@@ -645,7 +723,8 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
         unlock(&hdl->inode->lock);
     }
 
-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
+    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
+                             (uint64_t)actual_pos, (uint64_t)(actual_pos + count));
     return (ssize_t)count;
 }
 
@@ -791,13 +870,31 @@ static int chroot_fchmod(struct libos_handle* hdl, mode_t perm) {
     return 0;
 }
 
+/* With per-page manifest loading active (the PAL capability gate is on and the
+ * file's manifest entry carries a page list), mappings of a trusted file are
+ * demand-filled and verified per page; every other file uses the pristine emulated
+ * implementation, unchanged. */
+static int chroot_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
+                       uint64_t offset, size_t* valid_size) {
+    if (trusted_pagelist_supported() && hdl->inode && chroot_inode_uses_pagelist(hdl->inode))
+        return trusted_page_mmap(hdl, addr, size, prot, flags, offset, valid_size);
+    return generic_emulated_mmap(hdl, addr, size, prot, flags, offset, valid_size);
+}
+
+static int chroot_msync(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
+                        uint64_t offset) {
+    if (trusted_pagelist_supported() && hdl->inode && chroot_inode_uses_pagelist(hdl->inode))
+        return trusted_page_msync(hdl, addr, size, prot, flags, offset);
+    return generic_emulated_msync(hdl, addr, size, prot, flags, offset);
+}
+
 struct libos_fs_ops chroot_fs_ops = {
     .mount      = &chroot_mount,
     .flush      = &chroot_flush,
     .read       = &chroot_read,
     .write      = &chroot_write,
-    .mmap       = &generic_emulated_mmap,
-    .msync      = &generic_emulated_msync,
+    .mmap       = &chroot_mmap,
+    .msync      = &chroot_msync,
     /* TODO: this function emulates lseek() completely inside the LibOS, but some device files may
      * report size == 0 during fstat() and may provide device-specific lseek() logic; this emulation
      * breaks for such device-specific cases */

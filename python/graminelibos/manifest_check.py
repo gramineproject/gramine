@@ -4,6 +4,7 @@
 
 from voluptuous import (
     Any,
+    Optional,
     Required,
     Schema,
 )
@@ -56,6 +57,11 @@ GramineManifestSchema = Schema({
     Required('libos'): {
         Required('entrypoint'): str,
         'check_invalid_pointers': bool,
+        'inproc_max_processes': int,
+        'inproc_processes': bool,
+        'inproc_quantum_ms': int,
+        'inproc_region_size': int,
+        'page_cache_pages': int,
     },
 
     Required('loader'): {
@@ -90,6 +96,8 @@ GramineManifestSchema = Schema({
         'isvprodid': int,
         'isvsvn': int,
         'max_threads': int,
+        # TODO: validator for sha256
+        'page_list_sha256': str,
         'preheat_enclave': bool,
         'profile': {
             'enable': Any('none', 'main', 'all'),
@@ -104,7 +112,9 @@ GramineManifestSchema = Schema({
             'misc_mask': _mask32,
         },
         # TODO: validator for sha256
-        'trusted_files': [Any(str, {'uri': _uri, 'sha256': str})],
+        'trusted_files': [Any(str, {'uri': _uri, Optional('sha256'): str,
+                                     Optional('page_offset'): int,
+                                     Optional('page_count'): int})],
         'use_exinfo': bool,
         'vtune_profile': bool,
     },

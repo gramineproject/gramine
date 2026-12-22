@@ -52,6 +52,47 @@ static void sgx_emodpe(uint64_t addr, uint64_t prot) {
     /* `EMODPE` does not return errors, it can only fault. */
 }
 
+/* Copies the committed page at `src_addr` into the pending (EAUG'ed, not yet accepted)
+ * page at `dst_addr`, giving the destination the permissions `prot` in the same step
+ * (`ENCLU[EACCEPTCOPY]`). Until this instruction runs, the destination page cannot be
+ * accessed by any enclave thread (every access faults), so its contents are never
+ * observable in a partially prepared state. */
+static int sgx_eacceptcopy(uint64_t dst_addr, uint64_t src_addr, uint64_t prot) {
+    alignas(64) sgx_arch_sec_info_t secinfo = {
+        .flags = (SGX_PAGE_TYPE_REG << SGX_SECINFO_FLAGS_TYPE_SHIFT) | prot,
+    };
+    /* Same error convention as `sgx_eaccept`. */
+    return -enclu(EACCEPTCOPY, (uint64_t)&secinfo, dst_addr, src_addr);
+}
+
+/*
+ * Publishes the contents of the committed page at `src_addr` into the lazily allocated
+ * page at `addr` (which the host kernel has added in the pending state, but which has
+ * not been accepted yet) with protection `prot`. Used by the lazy-page fill path: the
+ * fill upcall prepares the page's contents in a bounce page, and this function makes
+ * them visible at `addr` atomically together with the page's final permissions.
+ */
+int sgx_edmm_accept_copy_page(uintptr_t addr, uintptr_t src_addr, pal_prot_flags_t prot) {
+    uint64_t prot_flags = PAL_TO_SGX_PROT(prot);
+
+    if (prot_flags & SGX_SECINFO_FLAGS_W) {
+        /* HW limitation (same as in `sgx_edmm_add_pages`). */
+        prot_flags |= SGX_SECINFO_FLAGS_R;
+    }
+
+    /* No permission extension step is needed before the copy (unlike the
+     * accept flow in `sgx_edmm_add_pages`): EACCEPTCOPY takes the page's final
+     * permissions from its SECINFO directly, including execute. Extending the
+     * pending page first (EMODPE) would move it out of the pending state this
+     * instruction requires its destination to be in. */
+    int ret = sgx_eacceptcopy(addr, src_addr, prot_flags);
+    if (ret < 0) {
+        log_error("failed to publish filled page at address %#lx: %d", addr, ret);
+        return ret;
+    }
+    return 0;
+}
+
 int sgx_edmm_add_pages(uint64_t addr, size_t count, uint64_t prot) {
     int ret;
 
@@ -135,6 +176,11 @@ int sgx_edmm_remove_pages(uint64_t addr, size_t count) {
     return 0;
 }
 
+/* the committed-bitvector helpers are defined with the tracker range
+ * functions below (patch 0005) */
+static void set_enclave_committed_pages(uintptr_t start_addr, size_t page_count);
+static void clear_enclave_committed_pages(uintptr_t start_addr, size_t page_count);
+
 /* wrapper functions for the callbacks */
 static int sgx_edmm_add_pages_callback(uintptr_t addr, size_t count, void* prot) {
     int ret = sgx_edmm_add_pages(addr, count, *(uint64_t*)prot);
@@ -142,6 +188,7 @@ static int sgx_edmm_add_pages_callback(uintptr_t addr, size_t count, void* prot)
         return ret;
 
     unset_enclave_lazy_commit_pages(addr, count);
+    set_enclave_committed_pages(addr, count);
     return 0;
 }
 
@@ -152,6 +199,7 @@ static int sgx_edmm_remove_pages_callback(uintptr_t addr, size_t count,
         return ret;
 
     unset_enclave_lazy_commit_pages(addr, count);
+    clear_enclave_committed_pages(addr, count);
     return 0;
 }
 
@@ -162,6 +210,7 @@ static int sgx_edmm_remove_then_lazy_realloc_pages_callback(uintptr_t addr, size
         return ret;
 
     set_enclave_lazy_commit_pages(addr, count);
+    clear_enclave_committed_pages(addr, count);
     return 0;
 }
 
@@ -245,11 +294,21 @@ void init_enclave_lazy_commit_page_tracker(uintptr_t enclave_base_address, size_
         INIT_FAIL("Reserving bitvector for lazily committed pages failed");
     tracker->is_lazily_committed = (uint8_t*)lazy_commit_bitvector_addr;
 
+    uintptr_t committed_bitvector_addr;
+    ret = initial_mem_bkeep(lazy_commit_bitvector_size, &committed_bitvector_addr);
+    if (ret < 0)
+        INIT_FAIL("Reserving bitvector for committed pages failed");
+    tracker->is_committed = (uint8_t*)committed_bitvector_addr;
+
     size_t bitvector_page_alloc_status_size =
         UDIV_ROUND_UP(UDIV_ROUND_UP(lazy_commit_bitvector_size, PAGE_SIZE), 8);
     tracker->is_bitvector_page_allocated = calloc(1, bitvector_page_alloc_status_size);
     if (!tracker->is_bitvector_page_allocated)
         INIT_FAIL("Allocating meta bitvector for bitvector pages failed");
+    tracker->is_committed_bitvector_page_allocated =
+        calloc(1, bitvector_page_alloc_status_size);
+    if (!tracker->is_committed_bitvector_page_allocated)
+        INIT_FAIL("Allocating meta bitvector for committed bitvector pages failed");
 
     g_enclave_lazy_commit_page_tracker = tracker;
 }
@@ -315,9 +374,71 @@ void unset_enclave_lazy_commit_pages(uintptr_t start_addr, size_t page_count) {
     }
 }
 
+/* sets a range of committed enclave pages in the tracker (patch 0005); the
+ * tracker lock must be held, as for the lazy-bitvector range functions */
+static void set_enclave_committed_pages(uintptr_t start_addr, size_t page_count) {
+    assert(completely_within_tracked_range(start_addr, page_count));
+    assert(spinlock_is_locked(&g_enclave_lazy_commit_page_tracker_lock));
+    for (size_t i = 0; i < page_count; i++) {
+        size_t index = address_to_index(start_addr + i * PAGE_SIZE);
+        g_enclave_lazy_commit_page_tracker->is_committed[index / 8] |= 1 << (index % 8);
+    }
+}
+
+/* clears a range of committed enclave pages in the tracker (patch 0005) */
+static void clear_enclave_committed_pages(uintptr_t start_addr, size_t page_count) {
+    assert(completely_within_tracked_range(start_addr, page_count));
+    assert(spinlock_is_locked(&g_enclave_lazy_commit_page_tracker_lock));
+    for (size_t i = 0; i < page_count; i++) {
+        size_t index = address_to_index(start_addr + i * PAGE_SIZE);
+        g_enclave_lazy_commit_page_tracker->is_committed[index / 8] &= ~(1 << (index % 8));
+    }
+}
+
+/* Whether any page in the range is recorded as committed (patch 0005). A
+ * page whose `is_committed` bitvector page is not allocated yet has never
+ * been committed through the callbacks and reads as uncommitted. */
+bool sgx_edmm_range_has_committed_pages(uintptr_t addr, size_t page_count) {
+    if (!g_enclave_lazy_commit_page_tracker)
+        return false;
+    assert(completely_within_tracked_range(addr, page_count));
+
+    spinlock_lock(&g_enclave_lazy_commit_page_tracker_lock);
+    bool found = false;
+    for (size_t i = 0; i < page_count && !found; i++) {
+        size_t index = address_to_index(addr + i * PAGE_SIZE);
+        size_t bitvector_page_index = index / (PAGE_SIZE * 8);
+        size_t alloc_status_index = bitvector_page_index / 8;
+        uint8_t bit_mask = 1 << (bitvector_page_index % 8);
+        if (!(g_enclave_lazy_commit_page_tracker
+                  ->is_committed_bitvector_page_allocated[alloc_status_index] & bit_mask))
+            continue;
+        found = !!(g_enclave_lazy_commit_page_tracker->is_committed[index / 8] &
+                   (1 << (index % 8)));
+    }
+    spinlock_unlock(&g_enclave_lazy_commit_page_tracker_lock);
+    return found;
+}
+
 static int unset_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t page_count,
                                                     void* unused __attribute__((unused))) {
     unset_enclave_lazy_commit_pages(start_addr, page_count);
+    return 0;
+}
+
+static int set_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t page_count,
+                                                  void* unused __attribute__((unused))) {
+    set_enclave_lazy_commit_pages(start_addr, page_count);
+    return 0;
+}
+
+/* Marks pages published outside the commit callbacks (accept-copy) as
+ * committed (patch 0005): clears the lazy bits and sets the committed
+ * bits in one walk step. */
+static int mark_pages_committed_callback(uintptr_t start_addr, size_t page_count,
+                                         void* unused __attribute__((unused))) {
+    unset_enclave_lazy_commit_pages(start_addr, page_count);
+    set_enclave_committed_pages(start_addr, page_count);
     return 0;
 }
 
@@ -437,24 +558,30 @@ static int maybe_alloc_bitvector_pages_eagerly(uintptr_t start_addr, size_t page
 
     spinlock_lock(&g_enclave_lazy_commit_page_tracker_lock);
 
-    for (size_t bitvector_page_index = first_bitvector_page_index;
-         bitvector_page_index <= last_bitvector_page_index; bitvector_page_index++) {
-        size_t alloc_status_index = bitvector_page_index / 8;
-        uint8_t bit_mask = 1 << (bitvector_page_index % 8);
+    /* Both tracker bitvectors (`is_lazily_committed` and `is_committed`) have
+     * the same geometry; allocate the pages of each for the range. */
+    uint8_t* bitvectors[2] = {g_enclave_lazy_commit_page_tracker->is_lazily_committed,
+                              g_enclave_lazy_commit_page_tracker->is_committed};
+    uint8_t* alloc_statuses[2] = {
+        g_enclave_lazy_commit_page_tracker->is_bitvector_page_allocated,
+        g_enclave_lazy_commit_page_tracker->is_committed_bitvector_page_allocated};
+    for (size_t b = 0; b < 2; b++) {
+        for (size_t bitvector_page_index = first_bitvector_page_index;
+             bitvector_page_index <= last_bitvector_page_index; bitvector_page_index++) {
+            size_t alloc_status_index = bitvector_page_index / 8;
+            uint8_t bit_mask = 1 << (bitvector_page_index % 8);
 
-        if ((g_enclave_lazy_commit_page_tracker->is_bitvector_page_allocated[alloc_status_index]
-                                                 & bit_mask) == 0) {
-            int ret = sgx_edmm_add_pages(
-                (uintptr_t)g_enclave_lazy_commit_page_tracker->is_lazily_committed +
-                bitvector_page_index * PAGE_SIZE,
-                /*count=*/1, PAL_TO_SGX_PROT(PAL_PROT_READ | PAL_PROT_WRITE));
-            if (ret < 0) {
-                spinlock_unlock(&g_enclave_lazy_commit_page_tracker_lock);
-                return ret;
+            if ((alloc_statuses[b][alloc_status_index] & bit_mask) == 0) {
+                int ret = sgx_edmm_add_pages(
+                    (uintptr_t)bitvectors[b] + bitvector_page_index * PAGE_SIZE,
+                    /*count=*/1, PAL_TO_SGX_PROT(PAL_PROT_READ | PAL_PROT_WRITE));
+                if (ret < 0) {
+                    spinlock_unlock(&g_enclave_lazy_commit_page_tracker_lock);
+                    return ret;
+                }
+
+                alloc_statuses[b][alloc_status_index] |= bit_mask;
             }
-
-            g_enclave_lazy_commit_page_tracker->is_bitvector_page_allocated[alloc_status_index]
-                                                |= bit_mask;
         }
     }
 
@@ -486,6 +613,39 @@ int uncommit_then_lazy_realloc_pages(uintptr_t start_addr, size_t page_count) {
 
     return walk_pages(start_addr, page_count, /*walk_set_pages=*/false,
                       sgx_edmm_remove_then_lazy_realloc_pages_callback, /*arg=*/NULL,
+                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
+}
+
+/* Marks lazily allocated pages as committed in the tracker without touching their
+ * contents or permissions (for pages published by `sgx_edmm_accept_copy_page`, whose
+ * acceptance did not go through the commit callbacks above). */
+int mark_lazy_pages_committed(uintptr_t start_addr, size_t page_count) {
+    assert(g_enclave_lazy_commit_page_tracker);
+    assert(completely_within_tracked_range(start_addr, page_count));
+
+    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
+    if (ret < 0)
+        return ret;
+
+    return walk_pages(start_addr, page_count, /*walk_set_pages=*/true,
+                      mark_pages_committed_callback, /*arg=*/NULL,
+                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
+}
+
+/* Marks lazily allocated pages as not committed in the tracker without touching the
+ * pages themselves (the counterpart of `mark_lazy_pages_committed`). Used to return a
+ * page whose fill failed to the lazy state: the next fault on the page takes the
+ * fill path again. */
+int mark_lazy_pages_uncommitted(uintptr_t start_addr, size_t page_count) {
+    assert(g_enclave_lazy_commit_page_tracker);
+    assert(completely_within_tracked_range(start_addr, page_count));
+
+    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
+    if (ret < 0)
+        return ret;
+
+    return walk_pages(start_addr, page_count, /*walk_set_pages=*/false,
+                      set_enclave_lazy_commit_pages_callback, /*arg=*/NULL,
                       /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
 }
 

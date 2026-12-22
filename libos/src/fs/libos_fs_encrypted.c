@@ -502,8 +502,14 @@ static int encrypted_file_alloc(const char* uri, struct libos_encrypted_files_ke
     if (!enc)
         return -ENOMEM;
 
+    if (!create_lock(&enc->lock)) {
+        free(enc);
+        return -ENOMEM;
+    }
+
     enc->uri = strdup(uri);
     if (!enc->uri) {
+        destroy_lock(&enc->lock);
         free(enc);
         return -ENOMEM;
     }
@@ -559,6 +565,7 @@ void encrypted_file_destroy(struct libos_encrypted_file* enc) {
     assert(!enc->pf);
     assert(!enc->pal_handle);
     assert(!enc->recovery_file_pal_handle);
+    destroy_lock(&enc->lock);
     free(enc->uri);
     free(enc);
 }
@@ -590,7 +597,9 @@ void encrypted_file_put(struct libos_encrypted_file* enc) {
 int encrypted_file_flush(struct libos_encrypted_file* enc) {
     assert(enc->pf);
 
+    lock(&enc->lock);
     pf_status_t pfs = pf_flush(enc->pf);
+    unlock(&enc->lock);
     if (PF_FAILURE(pfs)) {
         log_warning("pf_flush failed: %s", pf_strerror(pfs));
         return -EACCES;
@@ -608,7 +617,9 @@ int encrypted_file_read(struct libos_encrypted_file* enc, void* buf, size_t buf_
         return -EOVERFLOW;
 
     size_t count;
+    lock(&enc->lock);
     pf_status_t pfs = pf_read(enc->pf, offset, buf_size, buf, &count);
+    unlock(&enc->lock);
     if (PF_FAILURE(pfs)) {
         log_warning("pf_read failed: %s", pf_strerror(pfs));
         return -EACCES;
@@ -626,7 +637,9 @@ int encrypted_file_write(struct libos_encrypted_file* enc, const void* buf, size
     if (OVERFLOWS(uint64_t, offset))
         return -EOVERFLOW;
 
+    lock(&enc->lock);
     pf_status_t pfs = pf_write(enc->pf, offset, buf_size, buf);
+    unlock(&enc->lock);
     if (PF_FAILURE(pfs)) {
         log_warning("pf_write failed: %s", pf_strerror(pfs));
         return -EACCES;
@@ -640,7 +653,9 @@ int encrypted_file_get_size(struct libos_encrypted_file* enc, file_off_t* out_si
     assert(enc->pf);
 
     uint64_t size;
+    lock(&enc->lock);
     pf_status_t pfs = pf_get_size(enc->pf, &size);
+    unlock(&enc->lock);
     if (PF_FAILURE(pfs)) {
         log_warning("pf_get_size failed: %s", pf_strerror(pfs));
         return -EACCES;
@@ -659,7 +674,9 @@ int encrypted_file_set_size(struct libos_encrypted_file* enc, file_off_t size) {
     if (OVERFLOWS(uint64_t, size))
         return -EOVERFLOW;
 
+    lock(&enc->lock);
     pf_status_t pfs = pf_set_size(enc->pf, size);
+    unlock(&enc->lock);
     if (PF_FAILURE(pfs)) {
         log_warning("pf_set_size failed: %s", pf_strerror(pfs));
         return -EACCES;
@@ -676,6 +693,10 @@ int encrypted_file_rename(struct libos_encrypted_file* enc, const char* new_uri)
     char* new_uri_copy = strdup(new_uri);
     if (!new_uri_copy)
         return -ENOMEM;
+
+    /* Held for the whole rename: the protected-files rename, the stream rename and
+     * the `enc->uri` swap must not interleave with operations on the same file. */
+    lock(&enc->lock);
 
     assert(strstartswith(enc->uri, URI_PREFIX_FILE));
     const char* old_path = enc->uri + static_strlen(URI_PREFIX_FILE);
@@ -723,6 +744,7 @@ int encrypted_file_rename(struct libos_encrypted_file* enc, const char* new_uri)
     ret = 0;
 
 out:
+    unlock(&enc->lock);
     free(new_normpath);
     free(new_uri_copy);
     return ret;

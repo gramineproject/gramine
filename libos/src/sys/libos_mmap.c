@@ -12,7 +12,10 @@
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
+#include "libos_page_cache.h"
+#include "libos_trusted_pages.h"
 #include "libos_table.h"
 #include "libos_vma.h"
 #include "linux_abi/errors.h"
@@ -62,6 +65,26 @@ static int check_prot(int prot) {
     return 0;
 }
 
+/* Patch 0005: drops the current process's view of the shared-zone range
+ * [`begin`, `end`), part of the shared VMA starting at `vma_addr` with length
+ * `vma_length`. The pages are freed only when this drop removes the whole
+ * allocation and its last registry reference; otherwise the range is sealed
+ * (the next process's switch-in re-applies its own recorded protections for its
+ * view of the allocation). */
+static void inproc_shared_unmap(void* vma_addr, size_t vma_length, uintptr_t begin,
+                                uintptr_t end) {
+    bool whole_vma = begin == (uintptr_t)vma_addr
+                     && end == (uintptr_t)vma_addr + vma_length;
+    bool last = whole_vma && inproc_shared_release(vma_addr);
+    if (last) {
+        if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+            BUG();
+        }
+    } else if (PalVirtualMemoryProtect((void*)begin, end - begin, 0) < 0) {
+        BUG();
+    }
+}
+
 long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long prot,
                         unsigned long flags, unsigned long fd, unsigned long offset) {
     struct libos_handle* hdl = NULL;
@@ -91,7 +114,7 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         return -EINVAL;
 
     /* This check is Gramine specific. */
-    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL)) {
+    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL | VMA_PAGECACHE)) {
         return -EINVAL;
     }
 
@@ -142,8 +165,10 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         }
 
         /* ignore MAP_NORESERVE for file-backed mappings as we consider this rare and not worth
-         * optimizing */
-        flags &= ~MAP_NORESERVE;
+         * optimizing -- except for encrypted files when the page cache is active: there,
+         * lazy allocation is the mechanism the cache is built on */
+        if (!(hdl->type == TYPE_CHROOT_ENCRYPTED && page_cache_enabled()))
+            flags &= ~MAP_NORESERVE;
     }
 
 #ifdef MAP_32BIT
@@ -160,6 +185,14 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
     if ((flags & MAP_SHARED) && hdl && hdl->fs && !strcmp(hdl->fs->name, "untrusted_shm")) {
         memory_range_start = g_pal_public_state->shared_address_start;
         memory_range_end = g_pal_public_state->shared_address_end;
+    } else if (inproc_is_enabled() && (flags & MAP_SHARED)
+               && !(hdl && hdl->type == TYPE_CHROOT_ENCRYPTED)) {
+        /* Patch 0005: explicitly shared mappings (anonymous or file-backed) live in
+         * the in-enclave shared zone, at the same address for every process. The PAL
+         * shared range (untrusted host memory, used by "untrusted_shm" above) and
+         * the page-cache path for encrypted files keep their existing ranges. */
+        memory_range_start = inproc_shared_base();
+        memory_range_end = inproc_shared_end();
     } else {
         memory_range_start = g_pal_public_state->memory_address_start;
         memory_range_end = g_pal_public_state->memory_address_end;
@@ -198,7 +231,17 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
                 /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
                 assert(begin < end);
 
-                if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+                if (vma->flags & VMA_PAGECACHE) {
+                    page_cache_unmap_range(vma, begin, end);
+                }
+
+                if (vma->trusted_page) {
+                    trusted_page_unmap_range(vma, begin, end);
+                }
+
+                if (inproc_is_enabled() && inproc_addr_is_shared((void*)begin)) {
+                    inproc_shared_unmap(vma->addr, vma->length, begin, end);
+                } else if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
                     BUG();
                 }
             }
@@ -277,6 +320,17 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         bkeep_remove_tmp_vma(tmp_vma);
     }
 
+    if (ret == 0 && inproc_is_enabled() && inproc_addr_is_shared((void*)addr)) {
+        /* Patch 0005: mark the record as an explicitly shared mapping and register
+         * the allocation for reference counting (fork inheritance, exit cleanup). */
+        if (bkeep_vma_set_inproc_shared((void*)addr) < 0) {
+            BUG();
+        }
+        if (inproc_shared_register((void*)addr, length) < 0) {
+            BUG();
+        }
+    }
+
 out_handle:
     if (hdl) {
         put_handle(hdl);
@@ -339,6 +393,12 @@ long libos_syscall_mprotect(void* addr, size_t length, int prot) {
     if (ret < 0) {
         return pal_to_unix_errno(ret);
     }
+    if (inproc_is_enabled()) {
+        /* The blanket application above also unseals pages the inproc
+         * frame layer keeps sealed until first touch; restore the seal
+         * now that the final host protection is in place. */
+        inproc_mprotect_reseal((uintptr_t)addr, (uintptr_t)addr + length);
+    }
 
     return 0;
 }
@@ -379,13 +439,27 @@ long libos_syscall_munmap(void* _addr, size_t length) {
         /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
         assert(begin < end);
 
+        if (vma->flags & VMA_PAGECACHE) {
+            /* The msync pass above already wrote back dirty shared pages; forget the
+             * cache entries for this range before the pages stop existing. */
+            page_cache_unmap_range(vma, begin, end);
+        }
+
+        if (vma->trusted_page) {
+            /* Forget the filled-page records for this range before the pages stop
+             * existing. */
+            trusted_page_unmap_range(vma, begin, end);
+        }
+
         void* tmp_vma = NULL;
         ret = bkeep_munmap((void*)begin, end - begin, /*is_internal=*/false, &tmp_vma);
         if (ret < 0) {
             BUG();
         }
 
-        if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+        if (inproc_is_enabled() && inproc_addr_is_shared((void*)begin)) {
+            inproc_shared_unmap(vma->addr, vma->length, begin, end);
+        } else if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
             BUG();
         }
 
@@ -509,7 +583,8 @@ long libos_syscall_madvise(unsigned long start, size_t len_in, int behavior) {
             return -ENOSYS; // Not implemented
 
         case MADV_DONTNEED: {
-            return madvise_dontneed_range(start, start + len);
+            long mv_ret = madvise_dontneed_range(start, start + len);
+            return mv_ret;
         }
     }
     return -EINVAL;
@@ -539,7 +614,12 @@ long libos_syscall_msync(unsigned long start, size_t len_orig, int flags) {
         flags |= MS_ASYNC;
     }
 
-    if (!is_user_memory_readable((void*)start, len)) {
+    /* Linux validates the range against the mappings covering it, not against the
+     * current end of file: pages of a mapping that are past the file's size (after
+     * a truncate) are still mapped, they just have nothing to write back
+     * (`msync_range` clamps the write-back to the valid part of each VMA). Checking
+     * the readable (valid) part instead would fail such a range with ENOMEM. */
+    if (!is_in_adjacent_user_vmas_full_range((void*)start, len, /*prot=*/0)) {
         return -ENOMEM;
     }
 

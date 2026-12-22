@@ -21,6 +21,7 @@
 
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -99,9 +100,24 @@ static ssize_t pipe_read(struct libos_handle* hdl, void* buf, size_t count, file
     if (!hdl->info.pipe.ready_for_ops)
         return -EACCES;
 
+    if (inproc_is_enabled() && !(hdl->flags & O_NONBLOCK)) {
+        /* A blocking pipe read is a scheduler yield point (patch 0005, design
+         * section 5.6): wait for readiness through the in-enclave accounting
+         * instead of blocking inside the PAL. */
+        int wret = inproc_wait_stream(hdl->pal_handle, PAL_WAIT_READ, hdl->info.pipe.name);
+        if (wret < 0)
+            return wret;
+    }
+
+    inproc_prepare_pal_buffer(buf, count, /*writable=*/true);
     size_t orig_count = count;
     int ret = PalStreamRead(hdl->pal_handle, 0, &count, buf);
     ret = pal_to_unix_errno(ret);
+    if (ret == 0 && count > 0)
+        /* A successful read frees pipe space: a release event for
+         * this pipe's write waiters (patch 0005, release-order
+         * stamping). */
+        inproc_stream_released(hdl->pal_handle, hdl->info.pipe.name, PAL_WAIT_WRITE);
     maybe_epoll_et_trigger(hdl, ret, /*in=*/true, ret == 0 ? count < orig_count : false);
     if (ret < 0) {
         return ret;
@@ -118,9 +134,20 @@ static ssize_t pipe_write(struct libos_handle* hdl, const void* buf, size_t coun
     if (!hdl->info.pipe.ready_for_ops)
         return -EACCES;
 
+    if (inproc_is_enabled() && !(hdl->flags & O_NONBLOCK)) {
+        int wret = inproc_wait_stream(hdl->pal_handle, PAL_WAIT_WRITE, hdl->info.pipe.name);
+        if (wret < 0)
+            return wret;
+    }
+
+    inproc_prepare_pal_buffer(buf, count, /*writable=*/false);
     size_t orig_count = count;
     int ret = PalStreamWrite(hdl->pal_handle, 0, &count, (void*)buf);
     ret = pal_to_unix_errno(ret);
+    if (ret == 0 && count > 0)
+        /* A successful write is the release event for this pipe's
+         * read waiters (patch 0005, release-order stamping). */
+        inproc_stream_released(hdl->pal_handle, hdl->info.pipe.name, PAL_WAIT_READ);
     maybe_epoll_et_trigger(hdl, ret, /*in=*/false, ret == 0 ? count < orig_count : false);
     if (ret < 0) {
         if (ret == -EPIPE) {

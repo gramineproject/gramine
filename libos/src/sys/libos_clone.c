@@ -6,6 +6,7 @@
 
 #include "libos_checkpoint.h"
 #include "libos_fs.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
@@ -165,37 +166,47 @@ static long do_clone_new_vm(IDTYPE child_vmid, unsigned long flags, struct libos
 
     lock(&g_process.fs_lock);
     rwlock_read_lock(&g_process_id_lock);
-    struct libos_process process_description = {
-        .pid = thread->tid,
-        .ppid = g_process.pid,
-        .pgid = g_process.pgid,
-        .sid = g_process.sid,
-        .root = g_process.root,
-        .cwd = g_process.cwd,
-        .umask = g_process.umask,
-        .exec = g_process.exec,
-    };
+    /* The process description is heap-allocated: `struct libos_process` is
+     * large since patch 0005 moved the per-process state (including the signal
+     * queues) into it, and a by-value copy on this thread's LibOS stack
+     * overruns the stack on the fork path. */
+    struct libos_process* process_description = malloc(sizeof(*process_description));
+    if (!process_description) {
+        rwlock_read_unlock(&g_process_id_lock);
+        unlock(&g_process.fs_lock);
+        destroy_child_process(child_process);
+        return -ENOMEM;
+    }
+    memset(process_description, 0, sizeof(*process_description));
+    process_description->pid   = thread->tid;
+    process_description->ppid  = g_process.pid;
+    process_description->pgid  = g_process.pgid;
+    process_description->sid   = g_process.sid;
+    process_description->root  = g_process.root;
+    process_description->cwd   = g_process.cwd;
+    process_description->umask = g_process.umask;
+    process_description->exec  = g_process.exec;
     rwlock_read_unlock(&g_process_id_lock);
 
-    get_dentry(process_description.root);
-    get_dentry(process_description.cwd);
-    get_handle(process_description.exec);
+    get_dentry(process_description->root);
+    get_dentry(process_description->cwd);
+    get_handle(process_description->exec);
 
     unlock(&g_process.fs_lock);
 
-    INIT_LISTP(&process_description.children);
-    INIT_LISTP(&process_description.zombies);
+    INIT_LISTP(&process_description->children);
+    INIT_LISTP(&process_description->zombies);
 
-    clear_lock(&process_description.fs_lock);
-    clear_lock(&process_description.children_lock);
+    clear_lock(&process_description->fs_lock);
+    clear_lock(&process_description->children_lock);
 
-    child_process->pid = process_description.pid;
+    child_process->pid = process_description->pid;
     child_process->child_termination_signal = flags & CSIGNAL;
     child_process->uid = thread->uid;
     child_process->vmid = child_vmid;
 
     long ret = create_process_and_send_checkpoint(&migrate_fork, child_process,
-                                                  &process_description, thread);
+                                                  process_description, thread);
 
     if (parent_stack) {
         pal_context_set_sp(self->libos_tcb->context.regs, parent_stack);
@@ -203,21 +214,22 @@ static long do_clone_new_vm(IDTYPE child_vmid, unsigned long flags, struct libos
 
     thread->libos_tcb = NULL;
 
-    put_handle(process_description.exec);
-    put_dentry(process_description.cwd);
-    put_dentry(process_description.root);
+    put_handle(process_description->exec);
+    put_dentry(process_description->cwd);
+    put_dentry(process_description->root);
 
     if (ret >= 0) {
         if (set_parent_tid) {
             *set_parent_tid = thread->tid;
         }
 
-        ret = process_description.pid;
+        ret = process_description->pid;
     } else {
         /* Child creation failed, so it was not added to the children list. */
         destroy_child_process(child_process);
     }
 
+    free(process_description);
     return ret;
 }
 
@@ -370,6 +382,37 @@ long libos_syscall_clone(unsigned long flags, unsigned long user_stack_addr, int
     thread->tid = tid;
 
     if (clone_new_process) {
+        if (inproc_is_enabled()) {
+            /* In-enclave form of a new process (patch 0005): no new enclave is
+             * created; the child process is hosted by this LibOS instance and the
+             * child thread is started by `inproc_clone_process`, which takes
+             * ownership of `thread` on success. */
+            ret = inproc_clone_process(new_vmid, flags, thread, tls, user_stack_addr,
+                                       set_parent_tid);
+            if (ret < 0) {
+                /* The child was not started; we still own `thread`. */
+                put_thread(thread);
+
+                /* The child process did not take ownership of `tid`, let's change it
+                 * back (same unwinding as the cross-enclave failure path below). */
+                int tmp_ret = ipc_change_id_owner(tid, g_process_ipc_ids.self_vmid);
+                if (tmp_ret < 0) {
+                    log_debug("Failed to change back ID %u owner: %s", tid,
+                              unix_strerror(tmp_ret));
+                    /* No way to recover gracefully. */
+                    PalProcessExit(1);
+                }
+                /* ... and release it. */
+                tmp_ret = ipc_release_id_range(tid, tid);
+                if (tmp_ret < 0) {
+                    log_debug("Failed to release ID %u: %s", tid, unix_strerror(tmp_ret));
+                    /* No way to recover gracefully. */
+                    PalProcessExit(1);
+                }
+            }
+            return ret;
+        }
+
         ret = do_clone_new_vm(new_vmid, flags, thread, tls, user_stack_addr, set_parent_tid);
 
         /* We should not have saved any references to this thread anywhere and `put_thread` below
@@ -449,10 +492,20 @@ long libos_syscall_clone(unsigned long flags, unsigned long user_stack_addr, int
         goto clone_thread_failed;
     }
 
+    /* Patch 0005: the new thread's scheduler accounting is completed here,
+     * on the creator's side, BEFORE the thread is created: once
+     * `PalThreadCreate` returns, the new thread can run (and even exit)
+     * faster than the creator could account it, and no event of the new
+     * thread, its exit included, may precede its creation accounting.
+     * If the creation itself fails, the accounting is taken back (the
+     * thread never ran). */
+    inproc_thread_created(thread);
+
     PAL_HANDLE pal_handle = NULL;
     ret = PalThreadCreate(clone_implementation_wrapper, &new_args, &pal_handle);
     if (ret < 0) {
         ret = pal_to_unix_errno(ret);
+        inproc_thread_create_failed(thread);
         goto clone_thread_failed;
     }
 

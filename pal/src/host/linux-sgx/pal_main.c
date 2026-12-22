@@ -18,6 +18,7 @@
 #include "api.h"
 #include "asan.h"
 #include "assert.h"
+#include "enclave_ocalls.h"
 #include "gdb_integration/sgx_gdb.h"
 #include "init.h"
 #include "pal.h"
@@ -631,6 +632,34 @@ noreturn void pal_linux_main(void* uptr_libpal_uri, size_t libpal_uri_len, void*
     }
     g_pal_common_state.raw_manifest_data = manifest_addr;
     g_pal_public_state.manifest_root = manifest_root;
+
+    /* If the manifest anchors a trusted-file page list (root hash in
+     * `sgx.page_list_sha256`), load the list itself now, from the `<app>.pagelist`
+     * file next to the manifest: it stays in enclave memory for the process's whole
+     * lifetime and the LibOS verifies it against the root hash during its
+     * initialization, before any trusted file is served. The list is loaded only
+     * when this PAL can serve demand fills (EDMM); without EDMM the per-page
+     * mechanism is inactive and the list is never consulted. */
+    if (PalLazyPageFillSupported()) {
+        char* page_list_root = NULL;
+        ret = toml_string_in(manifest_root, "sgx.page_list_sha256", &page_list_root);
+        if (ret < 0) {
+            log_error("Cannot parse 'sgx.page_list_sha256'");
+            ocall_exit(1, /*is_exitgroup=*/true);
+        }
+        if (page_list_root) {
+            char* page_list_data = NULL;
+            size_t page_list_len = 0;
+            ret = ocall_load_page_list(&page_list_data, &page_list_len);
+            if (ret < 0) {
+                log_error("Failed to load the trusted-file page list: %s", pal_strerror(ret));
+                ocall_exit(1, /*is_exitgroup=*/true);
+            }
+            g_pal_public_state.trusted_page_list      = page_list_data;
+            g_pal_public_state.trusted_page_list_size = page_list_len;
+            free(page_list_root);
+        }
+    }
 
     bool edmm_enabled_manifest;
     ret = toml_bool_in(g_pal_public_state.manifest_root, "sgx.edmm_enable", /*defaultval=*/false,

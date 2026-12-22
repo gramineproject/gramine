@@ -14,6 +14,7 @@
 #include "libos_fs.h"
 #include "libos_fs_lock.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
@@ -447,6 +448,10 @@ noreturn void libos_init(const char* const* argv, const char* const* envp) {
 
     RUN_INIT(init_ipc);
     RUN_INIT(init_process);
+    /* In-enclave multi-process setup (patch 0005): must run before `init_threading`
+     * and the ELF loading so that address allocations are already subject to the
+     * zone layout. A no-op unless `libos.inproc_processes` is set. */
+    RUN_INIT(inproc_init);
     RUN_INIT(init_threading);
     RUN_INIT(init_mount_root);
     RUN_INIT(init_mount);

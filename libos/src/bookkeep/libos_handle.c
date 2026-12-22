@@ -7,6 +7,7 @@
 
 #include "libos_checkpoint.h"
 #include "libos_fs.h"
+#include "libos_inproc.h"
 #include "libos_fs_lock.h"
 #include "libos_handle.h"
 #include "libos_internal.h"
@@ -255,6 +256,13 @@ int init_std_handles(void) {
     if (handle_map->fd_top == FD_NULL || handle_map->fd_top < 2)
         handle_map->fd_top = 2;
 
+    /* Patch 0005: the initial process object owns this handle map (the threads of
+     * the process reference it through their `thread->handle_map`). */
+    if (!get_cur_process()->handle_map) {
+        get_handle_map(handle_map);
+        get_cur_process()->handle_map = handle_map;
+    }
+
     rwlock_write_unlock(&handle_map->lock);
     return 0;
 }
@@ -317,7 +325,19 @@ static struct libos_handle* __detach_fd_handle(struct libos_fd_handle* fd, int* 
                 vfd--;
             } while (!HANDLE_ALLOCATED(map->map[vfd]));
 
-        delete_epoll_items_for_fd(handle_fd, handle);
+        if (!inproc_is_enabled()) {
+            delete_epoll_items_for_fd(handle_fd, handle);
+        }
+        /* With in-enclave multi-process (patch 0005), the per-fd removal is
+         * wrong: handle objects and epoll instances are shared between the
+         * in-enclave processes, so one process closing its copy of an fd
+         * would unregister items another process added under the same fd
+         * number on the same handle (bug 17). Linux removes an epoll item
+         * only when the underlying file is released, i.e. when all copies
+         * of the descriptor are closed; here the items hold a reference on
+         * the handle, so they keep it alive and are unlinked when the item
+         * is deleted or the epoll instance is destroyed, which matches that
+         * rule. */
     }
 
     return handle;
@@ -487,6 +507,25 @@ out:
 
 int set_new_fd_handle(struct libos_handle* hdl, int fd_flags, struct libos_handle_map* handle_map) {
     return __set_new_fd_handle(0, hdl, fd_flags, handle_map, /*find_first=*/true);
+}
+
+int set_fd_cloexec(uint32_t fd, bool on) {
+    struct libos_handle_map* handle_map = get_thread_handle_map(NULL);
+    if (!handle_map) {
+        return -EBADF;
+    }
+    int ret = -EBADF;
+    rwlock_write_lock(&handle_map->lock);
+    if (fd <= handle_map->fd_top && HANDLE_ALLOCATED(handle_map->map[fd])) {
+        if (on) {
+            handle_map->map[fd]->flags |= FD_CLOEXEC;
+        } else {
+            handle_map->map[fd]->flags &= ~FD_CLOEXEC;
+        }
+        ret = 0;
+    }
+    rwlock_write_unlock(&handle_map->lock);
+    return ret;
 }
 
 int set_new_fd_handle_by_fd(uint32_t fd, struct libos_handle* hdl, int fd_flags,

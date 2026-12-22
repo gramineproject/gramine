@@ -148,6 +148,20 @@ void init_tsc(void) {
         return;
 }
 
+bool _PalLazyPageFillSupported(void) {
+    /* Only with EDMM does the PAL intercept faults on lazily allocated pages and
+     * run the fill upcall after committing them; on SGX1 all pages are committed
+     * at enclave load. */
+    return g_pal_linuxsgx_state.edmm_enabled;
+}
+
+bool _PalPageProtectSupported(void) {
+    /* Only with EDMM can the PAL change permissions of committed enclave pages
+     * (`set_committed_pages_permissions`); on SGX1 `PalVirtualMemoryProtect` is a
+     * no-op. */
+    return g_pal_linuxsgx_state.edmm_enabled;
+}
+
 int _PalSystemTimeQuery(uint64_t* out_usec) {
     int ret;
 

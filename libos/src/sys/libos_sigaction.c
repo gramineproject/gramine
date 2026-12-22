@@ -11,6 +11,7 @@
 
 #include <limits.h>
 
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
@@ -304,6 +305,23 @@ long libos_syscall_rt_sigpending(__sigset_t* set, size_t sigsetsize) {
     return 0;
 }
 
+struct kill_wakeup_ctx {
+    struct libos_process* proc;
+    int sig;
+};
+
+/* Process-filtered variant of the wakeup walk (patch 0005), mirroring
+ * `wakeup_timer_thread` in libos_alarm.c: in inproc mode the instance-wide
+ * thread list also holds sibling processes' threads, and the signal queued
+ * here belongs to the current process only, so the one-shot wakeup must not
+ * spend itself on (or resume) a thread of another process. */
+static int wakeup_own_thread_on_signal(struct libos_thread* thread, void* arg) {
+    struct kill_wakeup_ctx* ctx = arg;
+    if (thread->process != ctx->proc)
+        return 0;
+    return wakeup_one_thread_on_signal(thread, (void*)(long)ctx->sig);
+}
+
 int kill_current_proc(siginfo_t* info) {
     if (!info->si_signo) {
         return 0;
@@ -327,7 +345,12 @@ int kill_current_proc(siginfo_t* info) {
         unlock(&current->lock);
     }
 
-    ret = walk_thread_list(wakeup_one_thread_on_signal, (void*)(long)sig, /*one_shot=*/true);
+    if (inproc_is_enabled()) {
+        struct kill_wakeup_ctx ctx = { .proc = get_cur_process(), .sig = sig };
+        ret = walk_thread_list(wakeup_own_thread_on_signal, &ctx, /*one_shot=*/true);
+    } else {
+        ret = walk_thread_list(wakeup_one_thread_on_signal, (void*)(long)sig, /*one_shot=*/true);
+    }
     /* Ignore `-ESRCH` as this just means that currently no thread is able to handle the signal. */
     if (ret < 0 && ret != -ESRCH) {
         return ret;
@@ -337,6 +360,28 @@ int kill_current_proc(siginfo_t* info) {
 }
 
 int do_kill_proc(IDTYPE sender, IDTYPE pid, int sig) {
+    if (inproc_is_enabled()) {
+        struct libos_process* target = lookup_process_by_pid(pid);
+        if (target && target != get_cur_process()) {
+            /* In-enclave process (patch 0005): the target is not running (only one
+             * process runs at a time), so appending to its signal queue is enough;
+             * delivery happens when it becomes active. */
+            siginfo_t info = {
+                .si_signo = sig,
+                .si_pid   = sender,
+                .si_code  = SI_USER
+            };
+            return append_process_signal_to(target, &info);
+        }
+        if (!target && lookup_exited_process_by_pid(pid)) {
+            /* A process that exited in this enclave (patch 0005): while it is an
+             * unreaped zombie it still exists (kill succeeds, the signal is
+             * discarded); once reaped, the pid is gone. Never fall through to IPC
+             * for a pid this enclave owned. */
+            return process_is_unreaped_zombie(pid) ? 0 : -ESRCH;
+        }
+    }
+
     if (g_process.pid != pid) {
         return ipc_kill_process(g_process.pid, pid, sig);
     }
@@ -349,12 +394,77 @@ int do_kill_proc(IDTYPE sender, IDTYPE pid, int sig) {
     return kill_current_proc(&info);
 }
 
+struct kill_pgroup_ctx {
+    IDTYPE pgid;
+    IDTYPE sender;
+    int sig;
+    bool found;
+};
+
+/* `kill(-1)` delivery to one in-enclave process (patch 0005): every registered process
+ * except the sender's own. Reuses `kill_pgroup_ctx` (pgid unused here). */
+static int kill_all_cb(struct libos_process* proc, void* arg) {
+    struct kill_pgroup_ctx* ctx = arg;
+    if (proc->pid == ctx->sender) {
+        return 0;
+    }
+    ctx->found = true;
+    if (!ctx->sig) {
+        return 0;
+    }
+    siginfo_t info = {
+        .si_signo = ctx->sig,
+        .si_pid   = ctx->sender,
+        .si_code  = SI_USER
+    };
+    append_process_signal_to(proc, &info);
+    return 0;
+}
+
+static int kill_pgroup_cb(struct libos_process* proc, void* arg) {
+    struct kill_pgroup_ctx* ctx = arg;
+    rwlock_read_lock(&g_process_id_lock);
+    IDTYPE proc_pgid = proc->pgid;
+    rwlock_read_unlock(&g_process_id_lock);
+    if (proc_pgid != ctx->pgid) {
+        return 0;
+    }
+    ctx->found = true;
+    if (!ctx->sig) {
+        return 0;
+    }
+    siginfo_t info = {
+        .si_signo = ctx->sig,
+        .si_pid   = ctx->sender,
+        .si_code  = SI_USER
+    };
+    if (proc == get_cur_process()) {
+        kill_current_proc(&info);
+    } else {
+        append_process_signal_to(proc, &info);
+    }
+    return 0;
+}
+
 int do_kill_pgroup(IDTYPE sender, IDTYPE pgid, int sig) {
     rwlock_read_lock(&g_process_id_lock);
     IDTYPE current_pgid = g_process.pgid;
     rwlock_read_unlock(&g_process_id_lock);
     if (!pgid) {
         pgid = current_pgid;
+    }
+
+    if (inproc_is_enabled()) {
+        /* Deliver to all in-enclave processes in the group (patch 0005). Processes in
+         * other enclaves remain unreachable here, as before. */
+        struct kill_pgroup_ctx ctx = {
+            .pgid = pgid, .sender = sender, .sig = sig, .found = false,
+        };
+        for_each_process(kill_pgroup_cb, &ctx);
+        if (ctx.found) {
+            return 0;
+        }
+        return -ESRCH;
     }
 
     /* TODO: currently process groups are not supported. */
@@ -396,6 +506,14 @@ long libos_syscall_kill(pid_t pid, int sig) {
         /* If `pid` equals -1, then signal is sent to every process for which the calling process
          * has permission to send, which means all processes in Gramine. NOTE: On Linux, kill(-1)
          * does not signal the calling process. */
+        if (inproc_is_enabled()) {
+            /* In-enclave processes first (patch 0005), then processes in other
+             * enclaves via IPC, as before. */
+            struct kill_pgroup_ctx ctx = {
+                .pgid = 0, .sender = g_process.pid, .sig = sig, .found = false,
+            };
+            for_each_process(kill_all_cb, &ctx);
+        }
         return ipc_kill_all(g_process.pid, sig);
     } else if (pid == 0) {
         /* If `pid` equals 0, then signal is sent to every process in the process group of
@@ -411,6 +529,39 @@ long libos_syscall_kill(pid_t pid, int sig) {
 int do_kill_thread(IDTYPE sender, IDTYPE tgid, IDTYPE tid, int sig) {
     if (sig < 0 || sig > SIGS_CNT)
         return -EINVAL;
+
+    if (inproc_is_enabled() && g_process.pid != tgid) {
+        /* Thread of another in-enclave process (patch 0005): append to the thread's
+         * queue directly. The target process is not running, so no wakeup is needed;
+         * delivery happens when it becomes active. */
+        struct libos_process* target = lookup_process_by_pid(tgid);
+        if (!target && lookup_exited_process_by_pid(tgid)) {
+            /* The process exited in this enclave (patch 0005); its threads are
+             * gone with it. */
+            return -ESRCH;
+        }
+        if (target) {
+            struct libos_thread* thread = lookup_thread(tid);
+            if (!thread || thread->process != target) {
+                if (thread) {
+                    put_thread(thread);
+                }
+                return -ESRCH;
+            }
+            if (!sig) {
+                put_thread(thread);
+                return 0;
+            }
+            siginfo_t info = {
+                .si_signo = sig,
+                .si_pid   = sender,
+                .si_code  = SI_TKILL,
+            };
+            int ret = append_signal(thread, &info);
+            put_thread(thread);
+            return ret;
+        }
+    }
 
     if (g_process.pid != tgid) {
         return ipc_kill_thread(sender, tgid, tid, sig);

@@ -8,6 +8,7 @@
  */
 
 #include "libos_checkpoint.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_table.h"
@@ -16,14 +17,10 @@
 #include "pal.h"
 #include "toml_utils.h"
 
-static struct {
-    size_t data_segment_size;
-    char* brk_start;
-    char* brk_current;
-    char* brk_end;
-} brk_region;
-
-static struct libos_lock brk_lock;
+/* The `brk` state and its lock live in the process object (patch 0005); the historical
+ * names below denote the *current* process's instances. */
+#define brk_region (get_cur_process()->brk_region)
+#define brk_lock   (get_cur_process()->brk_lock)
 
 int init_brk_region(void* brk_start, size_t data_segment_size) {
     int ret;
@@ -59,9 +56,20 @@ int init_brk_region(void* brk_start, size_t data_segment_size) {
         return -EINVAL;
     }
 
-    if (brk_start && brk_start <= g_pal_public_state->memory_address_end
-            && brk_max_size <= (uintptr_t)g_pal_public_state->memory_address_end
-            && (uintptr_t)brk_start < (uintptr_t)g_pal_public_state->memory_address_end - brk_max_size) {
+    /* Patch 0005: with in-enclave multi-process support, the brk area is a private
+     * mapping of the initial process and must land inside the execution window, so
+     * that the frame layer manages it like every other private mapping (an
+     * out-of-window reservation would alias the LibOS-internal zone: fork could
+     * not copy it and a child's exit teardown would free the parent's live heap,
+     * bug 24). Clamp the fixed placement to the window; if it does not fit, the
+     * "map anywhere" fallback below is already window-clamped in this mode. */
+    uintptr_t brk_range_end = (uintptr_t)g_pal_public_state->memory_address_end;
+    if (inproc_is_enabled())
+        brk_range_end = MIN(brk_range_end, (uintptr_t)inproc_window_end());
+
+    if (brk_start && brk_start <= (void*)brk_range_end
+            && brk_max_size <= brk_range_end
+            && (uintptr_t)brk_start < brk_range_end - brk_max_size) {
         int ret;
         size_t offset = 0;
 
@@ -72,7 +80,7 @@ int init_brk_region(void* brk_start, size_t data_segment_size) {
             }
             /* Linux randomizes brk at offset from 0 to 0x2000000 from main executable data section
              * https://elixir.bootlin.com/linux/v5.6.3/source/arch/x86/kernel/process.c#L914 */
-            offset %= MIN((size_t)0x2000000, (size_t)((char*)g_pal_public_state->memory_address_end
+            offset %= MIN((size_t)0x2000000, (size_t)((char*)brk_range_end
                                                       - brk_max_size - (char*)brk_start));
             offset = ALLOC_ALIGN_DOWN(offset);
         }

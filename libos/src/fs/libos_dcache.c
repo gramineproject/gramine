@@ -424,6 +424,12 @@ struct libos_inode* get_new_inode(struct libos_mount* mount, mode_t type, mode_t
         return NULL;
     }
 
+    if (!create_lock(&inode->refresh_lock)) {
+        destroy_lock(&inode->lock);
+        free(inode);
+        return NULL;
+    }
+
     inode->type = type;
     inode->perm = perm;
     inode->size = 0;
@@ -461,6 +467,7 @@ void put_inode(struct libos_inode* inode) {
 
         put_mount(inode->mount);
 
+        destroy_lock(&inode->refresh_lock);
         destroy_lock(&inode->lock);
         free(inode);
     }
@@ -744,6 +751,10 @@ BEGIN_RS_FUNC(inode) {
     get_mount(inode->mount);
 
     if (!create_lock(&inode->lock)) {
+        return -ENOMEM;
+    }
+
+    if (!create_lock(&inode->refresh_lock)) {
         return -ENOMEM;
     }
 

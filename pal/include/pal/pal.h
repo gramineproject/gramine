@@ -146,6 +146,15 @@ struct pal_public_state {
     int log_level;               /*!< what log messages to enable */
 
     /*
+     * Trusted-file page list (currently only for Linux-SGX PAL)
+     */
+    const void* trusted_page_list;      /*!< merged binary per-page hash list of all trusted
+                                             files, loaded by the PAL from the `<app>.pagelist`
+                                             file next to the manifest; the LibOS verifies it
+                                             against the root hash in the manifest before use */
+    uint64_t trusted_page_list_size;    /*!< size of `trusted_page_list` in bytes */
+
+    /*
      * Memory layout
      */
     bool disable_aslr;                      /*!< disable ASLR */
@@ -198,6 +207,15 @@ typedef uint32_t pal_prot_flags_t; /* bitfield */
 #define PAL_PROT_WRITECOPY  0x8
 #define PAL_PROT_LAZYALLOC 0x10
 #define PAL_PROT_MASK      0x1F
+
+/* Internal handshake bit between LibOS and the SGX PAL, not a protection: when the memory
+ * bookkeeping `get_vma_info` upcall returns this bit in the protection flags of a lazily
+ * allocated VMA, the PAL must invoke the lazy-page fill upcall (see
+ * `PalSetLazyPageFillUpcall`) for the page, so that LibOS can supply the file contents
+ * the page must be published with instead of leaving it zeroed. The PAL strips this bit
+ * before using the flags; it is deliberately outside `PAL_PROT_MASK` and must never be
+ * passed to `PalVirtualMemoryAlloc`/`PalVirtualMemoryProtect`. */
+#define PAL_PROT_FILL_ON_FAULT 0x20
 
 struct pal_initial_mem_range {
     uintptr_t start;
@@ -260,6 +278,79 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
                                     int (*free)(uintptr_t addr, size_t size),
                                     int (*get_vma_info)(uintptr_t addr,
                                                         pal_prot_flags_t* out_prot_flags));
+
+/*!
+ * \\brief Set the upcall invoked on lazily committed pages that need filling
+ *
+ * \\param fill_lazy_page  Function to call with the address of a page whose VMA was
+ *                        reported with `PAL_PROT_FILL_ON_FAULT`, the address of a
+ *                        PAL-owned bounce page, and a flag telling whether the page
+ *                        was already present. When the flag is clear, the faulting
+ *                        page is not yet accepted and cannot be observed by any
+ *                        thread; the function must write the contents the VMA is
+ *                        backed by into the bounce page (bytes it does not write
+ *                        must be zero) and return 0, upon which the PAL publishes
+ *                        the bounce page into the faulting page with the page's
+ *                        final permissions in a single step (`EACCEPTCOPY`), or
+ *                        return a negative PAL error to fail the fault (in which
+ *                        case the fault is propagated instead of being resolved
+ *                        with a zero page). When the flag is set, the PAL committed
+ *                        nothing for this fault: the page was already present,
+ *                        which (under the PAL's fill lock) means an earlier fill
+ *                        completed and the page still holds its filled contents,
+ *                        so the upcall only confirms that state and returns 0; the
+ *                        bounce address is 0 in that case and must not be touched.
+ *
+ * The SGX PAL invokes this upcall under a fill lock that serializes the fills of a
+ * page, so a second fault on the same page observes either the not-yet-published
+ * page (and faults again) or the fully published one, never a page whose contents
+ * are still being prepared. Only the SGX PAL uses this upcall, and only on VMAs
+ * whose bookkeeping info carries `PAL_PROT_FILL_ON_FAULT`; on all other VMAs and
+ * hosts the lazy-commit path is unchanged.
+ */
+void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fill_addr,
+                                                    bool page_was_present));
+
+/*!
+ * \brief Register an upcall that limits the protection used for a memory
+ *        fault's access check (patch 0005)
+ *
+ * The SGX EDMM fault handler asks the bookkeeping layer for a faulting
+ * page's VMA protection and resolves the fault itself when the access is
+ * within that protection. A LibOS that manages some committed pages'
+ * hardware protections itself (below their VMAs' logical protections)
+ * registers this upcall to report the effective protection for such a
+ * page: given the faulting address and the VMA protection, it returns
+ * the protection the access check must use. The handler consults it only
+ * for pages the EDMM tracker records as committed; lazily allocated and
+ * never-committed pages keep the VMA protection, because their faults
+ * belong to the PAL's commit and fill machinery. Only the SGX PAL uses
+ * this upcall.
+ */
+void PalSetMemoryFaultProtLimitUpcall(pal_prot_flags_t (*fault_prot_limit)(
+    uintptr_t addr, pal_prot_flags_t vma_prot));
+
+/*!
+ * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
+ *
+ * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
+ * page is intercepted by the PAL, the fill upcall runs, and the page is published
+ * with the filled contents.
+ * On every other host (and on SGX1) lazily allocated pages are completed by the host
+ * kernel or are not lazy at all, the fill upcall never runs, and callers must not
+ * rely on it. LibOS uses this as the gate for its page cache: with a false answer,
+ * no VMA is ever marked as fill-on-fault.
+ */
+bool PalLazyPageFillSupported(void);
+
+/*
+ * Whether `PalVirtualMemoryProtect` really changes hardware page permissions on this PAL
+ * (as opposed to being a no-op). LibOS uses this as the gate for its in-enclave
+ * multi-process support (patch 0005): with a false answer, page permissions cannot be
+ * used to keep one process's private pages inaccessible while another process runs,
+ * and the feature stays disabled.
+ */
+bool PalPageProtectSupported(void);
 
 /*
  * PROCESS CREATION

@@ -31,6 +31,15 @@ struct libos_vma_info {
     int flags; // MAP_* and VMA_*
     struct libos_handle* file;
     uint64_t file_offset;
+    /* the mapping is demand-filled per page against a trusted file's manifest page
+     * list (see `libos_trusted_pages.h`); set internally at mmap time, never by
+     * user input (a bool, not a VMA_* flag bit: the flag word has no free bit that
+     * is not a MAP_* value) */
+    bool trusted_page;
+    /* For a trusted-page mapping created by the ELF loader: the end of the segment's
+     * file-backed part. The fill zeroes the rest of the page containing this address
+     * (the loader cannot zero the tail itself, see `execute_loadcmd`). 0 if unset. */
+    uintptr_t trusted_data_end;
     char comment[VMA_COMMENT_LEN];
 };
 
@@ -41,6 +50,9 @@ struct libos_vma_info {
 /* vma is backed by a file and has been protected as writable, so it has to be checkpointed during
  * migration */
 #define VMA_TAINTED 0x40000000
+/* vma is a lazily allocated, page-cache-managed file mapping (see `libos_page_cache.h`);
+ * set internally by the page cache, never by user input */
+#define VMA_PAGECACHE 0x80000000
 
 int init_vma(void);
 
@@ -103,6 +115,16 @@ int bkeep_mmap_any_aslr(size_t length, int prot, int flags, struct libos_handle*
 /* Looks up VMA that starts at `begin_addr` and if found, updates `vma->valid_length`. */
 int bkeep_vma_update_valid_length(void* begin_addr, size_t valid_length);
 
+/* Marks the VMA starting at `begin_addr` as page-cache-managed (`VMA_PAGECACHE`). */
+int bkeep_vma_mark_pagecache(void* begin_addr);
+
+/* Marks the VMA starting at `begin_addr` as a trusted-page mapping (`trusted_page`). */
+int bkeep_vma_mark_trustedpage(void* begin_addr);
+/* Records the segment data end on the trusted-page VMA starting at `begin_addr`
+ * (used by the ELF loader). Returns -ENOENT if that VMA is not a trusted-page
+ * mapping. */
+int bkeep_vma_set_trusted_data_end(void* begin_addr, uintptr_t data_end);
+
 /* Looking up VMA that contains `addr`. If one is found, returns its description in `vma_info`.
  * This function increases ref-count of `vma_info->file` by one (if it is not NULL). */
 int lookup_vma(void* addr, struct libos_vma_info* vma_info);
@@ -110,6 +132,7 @@ int lookup_vma(void* addr, struct libos_vma_info* vma_info);
 /* Returns true if the whole range [`addr`, `addr` + `length`) is mapped as user memory and allows
  * for `prot` type of access. */
 bool is_in_adjacent_user_vmas(const void* addr, size_t length, int prot);
+bool is_in_adjacent_user_vmas_full_range(const void* addr, size_t length, int prot);
 
 /*
  * Dumps all non-internal and mapped VMAs.
@@ -135,11 +158,37 @@ int msync_range(uintptr_t begin, uintptr_t end);
 int msync_handle(struct libos_handle* hdl);
 
 /* Refresh page protections and optionally reload file contents of file mappings of `hdl`. Reloading
- * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings. */
+ * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings.
+ * The reload covers only the file range [`reload_begin`, `reload_end`) (the range the
+ * triggering write changed); the range is ignored when `reload_file_contents` is false. */
 void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
-                              bool reload_file_contents);
+                              bool reload_file_contents, uint64_t reload_begin,
+                              uint64_t reload_end);
 
 void debug_print_all_vmas(void);
+
+/* In-enclave multi-process support (patch 0005). `struct libos_process` is defined in
+ * `libos_process.h`. */
+struct libos_process;
+
+/* Marks the VMA starting at `begin_addr` as an explicitly shared in-enclave mapping. */
+int bkeep_vma_set_inproc_shared(void* begin_addr);
+
+/* Copies the process's private pages from the execution window into its storage slot,
+ * seals the window pages and detaches its VMA records from the global tree. */
+int vma_inproc_switch_out(struct libos_process* proc);
+/* Attaches the process's VMA records to the global tree, copies its pages back into the
+ * window and applies its recorded protections (including its shared-mapping views). */
+int vma_inproc_switch_in(struct libos_process* proc);
+/* Creates the child's detached VMA records as copies of the parent's and copies the
+ * parent's current window pages into the child's storage slot. */
+int vma_inproc_clone_private_vmas(struct libos_process* parent, struct libos_process* child);
+/* Frees the process's detached VMA records (used when a never-activated process dies). */
+void vma_inproc_discard(struct libos_process* proc);
+/* Removes all of the (active) process's VMA records from the global tree and frees
+ * their window pages; shared-zone pages are freed only when their last registry
+ * reference drops. Used on process exit. */
+void vma_inproc_remove_all(struct libos_process* proc);
 
 /* Returns the peak amount of memory usage */
 size_t get_peak_memory_usage(void);
