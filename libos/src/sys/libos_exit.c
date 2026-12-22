@@ -8,6 +8,7 @@
 
 #include "libos_fs_lock.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -62,8 +63,35 @@ noreturn void thread_exit(int error_code, int term_signal) {
         cur_thread->robust_list = NULL;
     }
 
-    /* Remove current thread from the threads list. */
-    if (!check_last_thread(/*mark_self_dead=*/true)) {
+    /* Remove current thread from the threads list. With in-enclave multi-process
+     * support (patch 0005), what matters is being the last thread of *this process*;
+     * threads of other processes and LibOS-internal threads do not count. */
+    bool is_last_thread = inproc_is_enabled()
+        ? check_last_thread_of_process(/*mark_self_dead=*/true)
+        : check_last_thread(/*mark_self_dead=*/true);
+    if (!is_last_thread) {
+        if (inproc_is_enabled() && cur_thread->clear_child_tid) {
+            /* Patch 0005 (bug 15): perform the clear_child_tid release here,
+             * on the exiting thread itself, while its process is necessarily
+             * active and its VMAs are attached. The stock path releases from
+             * the async worker's cleanup, whose current process is the
+             * initial process; for another in-enclave process the release
+             * would have to wait for that process's next activation, but the
+             * joiner is blocked in a futex wait on this very word inside that
+             * same process, so the activation trigger and the wakeup can both
+             * be lost and the join never completes. This is also the Linux
+             * shape: the exiting thread zeroes its tid word and wakes the
+             * futex as it exits (CLONE_CHILD_CLEARTID). `cleanup_thread`
+             * skips its own release because the field is cleared here. */
+            release_clear_child_tid(cur_thread->clear_child_tid);
+            cur_thread->clear_child_tid = NULL;
+        }
+
+        /* Patch 0005: scheduler accounting for the leaving thread; if it was the
+         * last runnable thread of the active process, another process is switched
+         * in. No-op when the feature is disabled. */
+        inproc_thread_exiting();
+
         if (cur_thread->pal_handle == g_pal_public_state->first_thread) {
             /*
              * Do not exit the main thread (and do not free its resources) if the main thread is not
@@ -132,6 +160,35 @@ noreturn void thread_exit(int error_code, int term_signal) {
 
     detach_all_fds();
 
+    if (inproc_is_enabled()
+            && !inproc_on_process_exit(get_cur_process(), error_code, term_signal)) {
+        /* This process exited but other in-enclave processes continue (patch 0005):
+         * the next process has been switched in by `inproc_on_process_exit`. End only
+         * this thread, mirroring the not-last-thread path above. */
+        cur_thread->clear_child_tid_pal = 1; /* any non-zero value suffices */
+        /* We pass this ownership to `cleanup_thread`. */
+        get_thread(cur_thread);
+        int64_t async_ret = install_async_event(NULL, 0, &cleanup_thread, cur_thread);
+
+        /* Take the reference to the current thread from the tcb. */
+        lock(&cur_thread->lock);
+        assert(cur_thread->libos_tcb->tp == cur_thread);
+        cur_thread->libos_tcb->tp = NULL;
+        unlock(&cur_thread->lock);
+        put_thread(cur_thread);
+
+        if (async_ret < 0) {
+            log_error("failed to set up async cleanup_thread (exiting without clear child tid),"
+                      " return code: %s", unix_strerror((int)async_ret));
+            put_thread(cur_thread);
+            PalThreadExit(NULL);
+            /* UNREACHABLE */
+        }
+
+        PalThreadExit(&cur_thread->clear_child_tid_pal);
+        /* UNREACHABLE */
+    }
+
     /* This is the last thread of the process. Let parent know we exited. */
     ret = ipc_cld_exit_send(error_code, term_signal);
     if (ret < 0) {
@@ -143,8 +200,18 @@ noreturn void thread_exit(int error_code, int term_signal) {
     libos_clean_and_exit(term_signal ? 128 + (term_signal & ~__WCOREDUMP_BIT) : error_code);
 }
 
+struct mark_thread_to_die_ctx {
+    struct libos_thread* self;
+    /* If non-NULL, only threads of this process are marked (patch 0005). */
+    struct libos_process* proc;
+};
+
 static int mark_thread_to_die(struct libos_thread* thread, void* arg) {
-    if (thread == (struct libos_thread*)arg) {
+    struct mark_thread_to_die_ctx* ctx = arg;
+    if (thread == ctx->self) {
+        return 0;
+    }
+    if (ctx->proc && thread->process != ctx->proc) {
         return 0;
     }
 
@@ -159,26 +226,34 @@ static int mark_thread_to_die(struct libos_thread* thread, void* arg) {
     return 1;
 }
 
-bool kill_other_threads(void) {
+bool kill_other_threads_of_process(struct libos_process* proc) {
     bool killed = false;
+    struct mark_thread_to_die_ctx ctx = { .self = get_cur_thread(), .proc = proc };
     /* Tell other threads to exit. Since `mark_thread_to_die` never returns an error, this call
      * cannot fail. */
-    if (walk_thread_list(mark_thread_to_die, get_cur_thread(), /*one_shot=*/false) != -ESRCH) {
+    if (walk_thread_list(mark_thread_to_die, &ctx, /*one_shot=*/false) != -ESRCH) {
         killed = true;
     }
     PalThreadYieldExecution();
 
-    /* Wait for all other threads to exit. */
-    while (!check_last_thread(/*mark_self_dead=*/false)) {
+    /* Wait for all other threads (of `proc`, if given) to exit. */
+    while (!(proc ? check_last_thread_of_process(/*mark_self_dead=*/false)
+                  : check_last_thread(/*mark_self_dead=*/false))) {
         /* Tell other threads to exit again - the previous announcement could have been missed by
          * threads that were just being created. */
-        if (walk_thread_list(mark_thread_to_die, get_cur_thread(), /*one_shot=*/false) != -ESRCH) {
+        if (walk_thread_list(mark_thread_to_die, &ctx, /*one_shot=*/false) != -ESRCH) {
             killed = true;
         }
         PalThreadYieldExecution();
     }
 
     return killed;
+}
+
+bool kill_other_threads(void) {
+    /* With in-enclave multi-process support, `execve` and `process_exit` must only kill
+     * threads of their own process (patch 0005). */
+    return kill_other_threads_of_process(inproc_is_enabled() ? get_cur_process() : NULL);
 }
 
 noreturn void process_exit(int error_code, int term_signal) {

@@ -12,6 +12,7 @@
 
 #include "libos_context.h"
 #include "libos_entry.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_thread.h"
 #include "pal.h"
@@ -213,6 +214,7 @@ void prepare_sigframe(PAL_CONTEXT* context, siginfo_t* siginfo, void* handler, v
     struct libos_thread* current = get_cur_thread();
 
     uint64_t stack = get_stack_for_sighandler(context->rsp, should_use_altstack);
+    uint64_t stack_top = stack;
 
     struct libos_xstate* xstate = NULL;
     stack = ALIGN_DOWN(stack - libos_xstate_size(), alignof(*xstate));
@@ -229,6 +231,13 @@ void prepare_sigframe(PAL_CONTEXT* context, siginfo_t* siginfo, void* handler, v
                   "Incorrect sigframe alignment");
 
     sigframe = (struct sigframe*)stack;
+    /* Patch 0005: the frame writes below (the xstate area, the sigframe
+     * and the restorer word at stack - 8) target app stack pages that
+     * may be sealed in the window. This function also runs inside the
+     * PAL's fault delivery, where a fault cannot be taken, so the
+     * frame's pages are materialized first. No-op when the mode is
+     * off. */
+    inproc_materialize_range(stack - 8, stack_top);
     /* This could probably be omited as we set all fields explicitly below. */
     memset(sigframe, 0, sizeof(*sigframe));
 

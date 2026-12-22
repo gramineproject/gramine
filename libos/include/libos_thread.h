@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "api.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_pollable_event.h"
 #include "libos_refcount.h"
@@ -36,34 +37,120 @@ struct libos_signal_dispositions {
     refcount_t ref_count;
 };
 
-/* For more info see: man signal(7) */
-#define MAX_SIGNAL_LOG 32
-
-struct libos_rt_signal_queue {
-    uint64_t put_idx;
-    uint64_t get_idx;
-    struct libos_signal* queue[MAX_SIGNAL_LOG];
-};
-
-/*
- * We store standard signals directly inside queue and real-time signals as pointers to objects
- * obtained via `malloc`.
- * `pending_mask` stores mask of signals present in this queue.
- * Accesses to this queue should be protected by a lock.
- */
-struct libos_signal_queue {
-    __sigset_t pending_mask;
-    struct libos_signal standard_signals[SIGRTMIN - 1];
-    struct libos_rt_signal_queue rt_signal_queues[SIGS_CNT - SIGRTMIN + 1];
-};
+/* `struct libos_rt_signal_queue` and `struct libos_signal_queue` live in `libos_signal.h`:
+ * the process-wide signal queue is a field of `struct libos_process` (patch 0005), which
+ * cannot include this header. */
 
 #define GET_CPU_MASK_LEN() (BITS_TO_LONGS(g_pal_public_state->topo_info.threads_cnt))
+
+struct libos_process;
 
 DEFINE_LIST(libos_thread);
 DEFINE_LISTP(libos_thread);
 struct libos_thread {
     /* Field for inserting threads on global `g_thread_list`. */
     LIST_TYPE(libos_thread) list;
+
+    /* Process this thread belongs to (patch 0005). `NULL` on LibOS-internal threads, which
+     * are bound to the initial process; see `get_cur_process()`. */
+    struct libos_process* process;
+
+    /* Patch 0005: scheduler accounting state: true while this thread is blocked in a
+     * LibOS wait primitive (between `inproc_thread_blocked` and
+     * `inproc_thread_unblocked`). */
+    bool inproc_blocked;
+
+    /* Patch 0005: while this thread is blocked in `inproc_wait_stream`,
+     * the PAL handle and event mask its wait polls, so a selection can
+     * test the wait's readiness directly (see
+     * `inproc_reconcile_stream_waits_locked` in libos_inproc.c). NULL
+     * when the thread is not in a stream wait. */
+    PAL_HANDLE inproc_stream_handle;
+    pal_wait_flags_t inproc_stream_event;
+    /* Patch 0005, release-order stamping: the sequence value claimed
+     * by the in-enclave release event that satisfied this thread's
+     * registered stream wait (see `inproc_stream_released`), or 0
+     * when no release has been recorded. The accounting that readies
+     * the thread (its own unblock, or a selection's reconcile) adopts
+     * this value as the thread's ready stamp, so threads readied by
+     * one release burst are ordered by the order of the releases
+     * themselves, not by the order their accounting happens to run. */
+    uint64_t inproc_release_seq;
+    /* Patch 0005: channel key of the registered wait, used to match
+     * release events to waiters. For pipe waits it is the pipe URI,
+     * which both ends of a pipe carry; it is empty for waits matched
+     * by PAL handle identity (eventfd) and for waits whose releases
+     * are not matched in-enclave (sockets). */
+    char inproc_stream_key[PIPE_URI_SIZE];
+
+    /* Patch 0005: next node in the owning process's deferred clear_child_tid
+     * release list (`libos_process::deferred_tid_releases`). */
+    struct libos_thread* inproc_tid_release_next;
+
+    /* Patch 0005, forced arbitration: this thread has checked in for its
+     * process's pending preemption (it is parked or about to park, hands off
+     * user memory), and the re-entry guard for the check-in's own gate wait.
+     * `inproc_preempt_context` holds the user context delivered by the
+     * arbitration interrupt while the thread is parked; it is restored into
+     * the upcall context when the process is reactivated. */
+    bool inproc_preempt_arrived;
+    bool inproc_preempt_checkin;
+    bool inproc_preempt_context_valid;
+    PAL_CONTEXT inproc_preempt_context;
+
+    /* Patch 0005: nonzero while this thread is inside the frame layer's
+     * page fill (the fill reads the file through the filesystem, whose
+     * PAL-buffer preparation must not re-enter the fault hook for the
+     * page being filled). */
+    unsigned int inproc_fill_depth;
+
+    /* Patch 0005, priority arbitration (design section 5.4): this thread's
+     * own scheduling values. The system has no process-level priority:
+     * policy and real-time priority are per thread (the `pid` argument of
+     * `sched_setscheduler` names a thread) and nice is stored and effective
+     * per thread. The zero values are the defaults (normal policy, rt
+     * priority 0, nice 0); a new thread inherits its creator's values (see
+     * `get_new_thread`), exec preserves them, and a forked child starts
+     * from the defaults when the creator's values carry
+     * `sched_reset_on_fork`. The values are consumed only in the in-enclave
+     * mode: there the sched syscalls store and report them and the arbiter
+     * reads them under the scheduler lock; in the original mode the
+     * syscalls keep the stock discard-and-constant behaviour and nothing
+     * reads the fields. */
+    int sched_policy;
+    int sched_rt_priority;
+    int sched_nice;
+    bool sched_reset_on_fork;
+
+    /* Patch 0005, priority arbitration: `inproc_ready_seq` is the arrival
+     * sequence of this thread's current ready period, stamped when the
+     * thread becomes runnable (creation, wakeup); a cluster's standing in
+     * a level's unserved competition is the smallest of these over its
+     * unserved runnable threads. `inproc_served_epoch` is the arbiter's
+     * round in which this thread was last marked served; the thread
+     * counts as served in the current round, at the level recorded in
+     * `inproc_served_level`, exactly when it equals the arbiter's
+     * current round (rounds count from 1, so the zero-initial value
+     * is never "served"). */
+    uint64_t inproc_ready_seq;
+    uint64_t inproc_served_epoch;
+    /* Patch 0005: the level at which the service recorded in
+     * `inproc_served_epoch` was rendered. The mark is per level:
+     * serving a thread's cluster at one level does not mark it at
+     * any other (design section 5.4), so the fold counts a thread
+     * as served only where epoch and level both match. */
+    int64_t inproc_served_level;
+
+    /* Patch 0005, cluster turns (design section 5.4): when this thread is
+     * a starting member of its process's current cluster turn,
+     * `inproc_turn_id` equals the process's current turn id and
+     * `inproc_turn_counted` records whether the member has been accounted
+     * served for that turn (it blocked, exited, or checked in at a
+     * preemption boundary). A thread that becomes ready mid-turn is not a
+     * member: it belongs to the cluster's next candidacy. Guarded by the
+     * scheduler lock. */
+    uint64_t inproc_turn_id;
+    bool inproc_turn_counted;
 
     /* Pointer to the bottom of the internal LibOS stack. */
     void* libos_stack_bottom;
@@ -230,8 +317,16 @@ static inline int thread_wait(uint64_t* timeout_us, bool ignore_pending_signals)
         return -EINTR;
     }
 
+    /* Patch 0005: scheduler accounting for the in-enclave process switch (may switch
+     * another process in if this was the last runnable thread of the active process);
+     * after the wait, the thread re-checks its process's gate before it touches user
+     * memory again. All three calls are no-ops when the feature is disabled. */
+    inproc_thread_blocked();
     int ret = PalEventWait(cur_thread->scheduler_event, timeout_us);
-    return ret == PAL_ERROR_TRYAGAIN ? -ETIMEDOUT : pal_to_unix_errno(ret);
+    ret = ret == PAL_ERROR_TRYAGAIN ? -ETIMEDOUT : pal_to_unix_errno(ret);
+    inproc_thread_unblocked();
+    inproc_gate_wait();
+    return ret;
 }
 
 static inline void thread_wakeup(struct libos_thread* thread) {
@@ -312,6 +407,9 @@ void add_thread(struct libos_thread* thread);
 
 void cleanup_thread(IDTYPE caller, void* thread);
 bool check_last_thread(bool mark_self_dead);
+/* Like `check_last_thread`, but only threads of the caller's process count
+ * (patch 0005). LibOS-internal threads (process == NULL) never count. */
+bool check_last_thread_of_process(bool mark_self_dead);
 
 int walk_thread_list(int (*callback)(struct libos_thread*, void*), void* arg, bool one_shot);
 
@@ -334,8 +432,16 @@ static inline void set_handle_map(struct libos_thread* thread, struct libos_hand
 }
 
 bool kill_other_threads(void);
+/* Like `kill_other_threads`, but only threads of `proc` are killed; a NULL `proc`
+ * kills all threads (patch 0005). */
+bool kill_other_threads_of_process(struct libos_process* proc);
 noreturn void thread_exit(int error_code, int term_signal);
 noreturn void process_exit(int error_code, int term_signal);
 
 void release_robust_list(struct robust_list_head* head);
 void release_clear_child_tid(int* clear_child_tid);
+/* Like `release_clear_child_tid`, but the futex wake is keyed with `owner`
+ * instead of the calling thread's process (patch 0005: used when the release
+ * is performed on behalf of a process other than the caller's, at the moment
+ * that process is activated). */
+void release_clear_child_tid_for_process(int* clear_child_tid, struct libos_process* owner);

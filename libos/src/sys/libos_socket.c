@@ -8,6 +8,7 @@
 #include "libos_fs.h"
 #include "libos_handle.h"
 #include "libos_internal.h"
+#include "libos_inproc.h"
 #include "libos_process.h"
 #include "libos_signal.h"
 #include "libos_socket.h"
@@ -278,6 +279,23 @@ long libos_syscall_socketpair(int family, int type, int protocol, int* sv) {
         if (ret < 0) {
             goto out;
         }
+    }
+
+    if (inproc_is_enabled()) {
+        /* SCM_RIGHTS key token for this pair (patch 0005): socketpair
+         * addresses are deliberately not meaningful, so the two endpoints
+         * share a random token as their transfer-queue key instead. */
+        uint64_t token = 0;
+        ret = PalRandomBitsRead(&token, sizeof(token));
+        if (ret < 0) {
+            ret = pal_to_unix_errno(ret);
+            goto out;
+        }
+        if (token == 0) {
+            token = 1;
+        }
+        handle2->info.sock.inproc_scm_token = token;
+        handle3->info.sock.inproc_scm_token = token;
     }
 
     int fd1 = set_new_fd_handle(handle2, is_cloexec ? FD_CLOEXEC : 0, NULL);
@@ -851,7 +869,14 @@ ssize_t do_recvmsg(struct libos_handle* handle, struct iovec* iov, size_t iov_le
     if (handle->type != TYPE_SOCK) {
         return -ENOTSOCK;
     }
-    if (!WITHIN_MASK(*flags, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC)) {
+    /* MSG_CMSG_CLOEXEC is only meaningful for the in-enclave SCM_RIGHTS path
+     * (patch 0005); with the feature off the flag stays rejected, exactly as
+     * in the base stack. */
+    unsigned int allowed_recv_flags = MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC;
+    if (inproc_is_enabled()) {
+        allowed_recv_flags |= MSG_CMSG_CLOEXEC;
+    }
+    if (!WITHIN_MASK(*flags, allowed_recv_flags)) {
         return -EOPNOTSUPP;
     }
 
@@ -990,9 +1015,24 @@ ssize_t do_recvmsg(struct libos_handle* handle, struct iovec* iov, size_t iov_le
 
     assert(!(*flags & MSG_PEEK));
 
+    bool cmsg_cloexec = !!(*flags & MSG_CMSG_CLOEXEC);
     size_t size = 0;
     ret = sock->ops->recv(handle, iov, iov_len, msg_control, msg_controllen_ptr, &size, addr,
                           addrlen_ptr, force_nonblocking);
+    if (!ret && cmsg_cloexec && msg_control && msg_controllen_ptr &&
+            *msg_controllen_ptr >= CMSG_LEN(sizeof(int))) {
+        /* Apply MSG_CMSG_CLOEXEC to fds delivered by an SCM_RIGHTS cmsg (only
+         * the in-enclave unix path produces one, patch 0005). */
+        struct cmsghdr* cmsg = (struct cmsghdr*)msg_control;
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+                cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            size_t n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            int* fds = (int*)CMSG_DATA(cmsg);
+            for (size_t i = 0; i < n; i++) {
+                set_fd_cloexec(fds[i], /*on=*/true);
+            }
+        }
+    }
     maybe_epoll_et_trigger(handle, ret, /*in=*/true, !ret ? size < total_size : false);
     if (!ret) {
         ret = *flags & MSG_TRUNC ? size : MIN(size, total_size);

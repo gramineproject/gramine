@@ -18,8 +18,10 @@
 #include "libos_defs.h"
 #include "libos_flags_conv.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
+#include "libos_process.h"
 #include "libos_page_cache.h"
 #include "libos_trusted_pages.h"
 #include "libos_tcb.h"
@@ -44,6 +46,11 @@ static int filter_saved_flags(int flags) {
 
 /* TODO: split flags into internal (Gramine) and Linux; also to consider: completely remove Linux
  * flags - we only need MAP_SHARED/MAP_PRIVATE and possibly MAP_STACK/MAP_GROWSDOWN */
+/* In-enclave multi-process (patch 0005): classification of a VMA record. */
+#define INPROC_VMA_PRIVATE 0 /* the owning process's private image in the execution window */
+#define INPROC_VMA_SHARED  1 /* explicitly shared mapping; pages live in the shared zone */
+#define INPROC_VMA_STORAGE 2 /* a process's private-image storage slot (LibOS-internal) */
+
 struct libos_vma {
     uintptr_t begin;
     uintptr_t end;
@@ -54,6 +61,26 @@ struct libos_vma {
     uint64_t offset; // offset inside `file`, where `begin` starts
     bool trusted_page; // demand-filled against a trusted file's manifest page list
     uintptr_t trusted_data_end; // segment data end recorded by the ELF loader, 0 if unset
+    /* Patch 0005: owning process of this record (NULL for LibOS-internal VMAs) and its
+     * in-enclave classification. The `vma_tree` always holds the *active* process's records
+     * plus the internal ones; inactive processes' records are detached onto the owning
+     * process's list (see `vma_inproc_switch_out`). */
+    struct libos_process* owner;
+    uint8_t inproc_kind;
+    /* Patch 0005: the frame layer's per-page table for a private VMA (see the
+     * frame-layer section at the end of this file): one frame id per page,
+     * indexed from `inproc_anchor`, with the materialized bitvector packed
+     * behind the entries. NULL while the VMA was never touched by the frame
+     * layer. Meaningless for shared and unmapped VMAs. */
+    int32_t* inproc_pages;
+    uintptr_t inproc_anchor;
+    size_t inproc_pages_len;
+    /* Patch 0005: true while the table was created at a moment the record's
+     * protection was still PROT_NONE, so the presence probe in
+     * `inproc_pages_ensure` never ran and the materialized bits say nothing
+     * about pages the stock machinery populated. Re-probed at switch-out
+     * once the protection is real (see `vma_inproc_switch_out`). */
+    bool inproc_table_unprobed;
     union {
         /* If this `vma` is used, it is included in `vma_tree` using this node. */
         struct avl_tree_node tree_node;
@@ -63,6 +90,15 @@ struct libos_vma {
     };
     char comment[VMA_COMMENT_LEN];
 };
+
+/* Patch 0005 frame layer (defined at the end of this file). */
+void inproc_pages_drop(struct libos_vma* vma);
+static void inproc_pages_split(struct libos_vma* old_vma, struct libos_vma* new_vma,
+                               uintptr_t addr);
+static void inproc_mprotect_fixup(uintptr_t begin, uintptr_t end, int prot);
+static void inproc_mprotect_presnapshot(uintptr_t begin, uintptr_t end);
+static bool inproc_vma_managed(struct libos_vma* vma);
+static pal_prot_flags_t inproc_pal_prot_limit(uintptr_t addr);
 
 static void copy_comment(struct libos_vma* vma, const char* comment) {
     size_t size = MIN(sizeof(vma->comment), strlen(comment) + 1);
@@ -85,6 +121,13 @@ static void copy_vma(struct libos_vma* old_vma, struct libos_vma* new_vma) {
     }
     new_vma->offset          = old_vma->offset;
     new_vma->trusted_page    = old_vma->trusted_page;
+    new_vma->owner           = old_vma->owner;
+    new_vma->inproc_kind     = old_vma->inproc_kind;
+    /* Frame tables are never shared between records: the clone path builds
+     * the child's own table, and `split_vma` partitions the original. */
+    new_vma->inproc_pages = NULL;
+    new_vma->inproc_anchor = 0;
+    new_vma->inproc_pages_len = 0;
     new_vma->trusted_data_end = old_vma->trusted_data_end;
     copy_comment(new_vma, old_vma->comment);
 }
@@ -250,6 +293,12 @@ static void split_vma(struct libos_vma* old_vma, struct libos_vma* new_vma, uint
 
     assert(old_vma->begin <= old_vma->valid_end && old_vma->valid_end <= old_vma->end);
     assert(new_vma->begin <= new_vma->valid_end && new_vma->valid_end <= new_vma->end);
+
+    if (old_vma->inproc_pages)
+        inproc_pages_split(old_vma, new_vma, addr);
+    /* The partitioned tables inherit the original's probe state (`copy_vma`
+     * does not carry it: it nulls the table fields for the split). */
+    new_vma->inproc_table_unprobed = old_vma->inproc_table_unprobed;
 }
 
 /*
@@ -556,6 +605,8 @@ out:
 }
 
 static void free_vma(struct libos_vma* vma) {
+    if (vma->inproc_pages)
+        inproc_pages_drop(vma);
     if (vma->file) {
         if (vma->file->inode) {
             uint64_t old_num_mmapped = __atomic_fetch_sub(&vma->file->inode->num_mmapped, 1,
@@ -602,6 +653,8 @@ static int pal_mem_bkeep_free(uintptr_t addr, size_t size);
 static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot_flags);
 static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr, uintptr_t fill_addr,
                                         bool page_was_present);
+static pal_prot_flags_t pal_mem_bkeep_fault_prot_limit(uintptr_t addr,
+                                                       pal_prot_flags_t vma_prot);
 
 #define ASLR_BITS 12
 /* This variable is written to only once, during initialization, so it does not need to
@@ -612,6 +665,7 @@ int init_vma(void) {
     PalSetMemoryBookkeepingUpcalls(pal_mem_bkeep_alloc, pal_mem_bkeep_free,
                                    pal_mem_bkeep_get_vma_info);
     PalSetLazyPageFillUpcall(pal_mem_bkeep_fill_lazy_page);
+    PalSetMemoryFaultProtLimitUpcall(pal_mem_bkeep_fault_prot_limit);
 
     size_t initial_ranges_count = 0;
     for (size_t i = 0; i < g_pal_public_state->initial_mem_ranges_len; i++) {
@@ -869,6 +923,8 @@ int bkeep_mmap_fixed(void* addr, size_t length, int prot, int flags, struct libo
             (void)__atomic_add_fetch(&new_vma->file->inode->num_mmapped, 1, __ATOMIC_RELAXED);
     }
     new_vma->offset = file ? offset : 0;
+    new_vma->owner       = (flags & VMA_INTERNAL) ? NULL : get_cur_process();
+    new_vma->inproc_kind = INPROC_VMA_PRIVATE;
     copy_comment(new_vma, comment ?: "");
 
     struct libos_vma* vmas_to_free = NULL;
@@ -1039,10 +1095,22 @@ int bkeep_mprotect(void* addr, size_t length, int prot, bool is_internal) {
         return -ENOMEM;
     }
 
+    if (!is_internal && inproc_is_enabled()) {
+        /* Preserve window-only content in the range before the protection
+         * change can make it unreadable (frame layer, patch 0005). */
+        inproc_mprotect_presnapshot((uintptr_t)addr, (uintptr_t)addr + length);
+    }
+
     spinlock_lock(&vma_tree_lock);
     int ret = _vma_bkeep_change((uintptr_t)addr, (uintptr_t)addr + length, prot, is_internal, &vma1,
                                 &vma2);
     spinlock_unlock(&vma_tree_lock);
+
+    if (ret == 0 && !is_internal && inproc_is_enabled()) {
+        /* The stock path applied the new protection to the window pages
+         * directly; reconcile it with the frame layer's sharing state. */
+        inproc_mprotect_fixup((uintptr_t)addr, (uintptr_t)addr + length, prot);
+    }
 
     if (vma1) {
         free_vma(vma1);
@@ -1120,6 +1188,8 @@ int bkeep_mmap_any_in_range(void* _bottom_addr, void* _top_addr, size_t length, 
             (void)__atomic_add_fetch(&new_vma->file->inode->num_mmapped, 1, __ATOMIC_RELAXED);
     }
     new_vma->offset = file ? offset : 0;
+    new_vma->owner       = (flags & VMA_INTERNAL) ? NULL : get_cur_process();
+    new_vma->inproc_kind = INPROC_VMA_PRIVATE;
     copy_comment(new_vma, comment ?: "");
 
     spinlock_lock(&vma_tree_lock);
@@ -1177,6 +1247,18 @@ out:
 
 int bkeep_mmap_any(size_t length, int prot, int flags, struct libos_handle* file, uint64_t offset,
                    const char* comment, void** ret_val_ptr) {
+    if (inproc_is_enabled()) {
+        /* Patch 0005: keep the address classes apart: LibOS-internal allocations go to the
+         * internal zone, everything else to the execution window. */
+        if (flags & VMA_INTERNAL) {
+            return bkeep_mmap_any_in_range((void*)inproc_internal_base(),
+                                           (void*)inproc_internal_end(),
+                                           length, prot, flags, file, offset, comment,
+                                           ret_val_ptr);
+        }
+        return bkeep_mmap_any_in_range((void*)inproc_window_base(), (void*)inproc_window_end(),
+                                       length, prot, flags, file, offset, comment, ret_val_ptr);
+    }
     return bkeep_mmap_any_in_range(g_pal_public_state->memory_address_start,
                                    g_pal_public_state->memory_address_end,
                                    length, prot, flags, file, offset, comment, ret_val_ptr);
@@ -1185,6 +1267,16 @@ int bkeep_mmap_any(size_t length, int prot, int flags, struct libos_handle* file
 int bkeep_mmap_any_aslr(size_t length, int prot, int flags, struct libos_handle* file,
                         uint64_t offset, const char* comment, void** ret_val_ptr) {
     int ret;
+    if (inproc_is_enabled() && !(flags & VMA_INTERNAL)) {
+        /* Patch 0005: ASLR allocations of the active process stay inside the window. */
+        uintptr_t top = MIN((uintptr_t)g_aslr_addr_top, (uintptr_t)inproc_window_end());
+        ret = bkeep_mmap_any_in_range((void*)inproc_window_base(), (void*)top, length, prot,
+                                      flags, file, offset, comment, ret_val_ptr);
+        if (ret >= 0) {
+            return ret;
+        }
+        return bkeep_mmap_any(length, prot, flags, file, offset, comment, ret_val_ptr);
+    }
     ret = bkeep_mmap_any_in_range(g_pal_public_state->memory_address_start, g_aslr_addr_top, length,
                                   prot, flags, file, offset, comment, ret_val_ptr);
     if (ret >= 0) {
@@ -1255,13 +1347,19 @@ int bkeep_vma_set_trusted_data_end(void* begin_addr, uintptr_t data_end) {
 
     spinlock_lock(&vma_tree_lock);
     struct libos_vma* vma = _lookup_vma((uintptr_t)begin_addr);
-    if (!vma || vma->begin != (uintptr_t)begin_addr || !vma->trusted_page) {
+    if (!vma || vma->begin != (uintptr_t)begin_addr) {
         ret = -ENOENT;
         goto out;
     }
 
+    /* The data end is recorded for every segment mapping, trusted or
+     * not: the trusted fill consumes it only for trusted pages, but
+     * the patch 0005 frame layer refills segment pages for any file
+     * and needs the same boundary to reproduce the segment view (see
+     * `inproc_fill_apply_view`). The success answer stays trusted-only,
+     * so the loader's eager tail memset for other files is unchanged. */
     vma->trusted_data_end = data_end;
-    ret = 0;
+    ret = vma->trusted_page ? 0 : -ENOENT;
 out:
     spinlock_unlock(&vma_tree_lock);
     return ret;
@@ -1320,6 +1418,22 @@ out:
     }
 
     return ret;
+}
+
+/* The fault-protection-limit upcall (patch 0005): the SGX EDMM fault
+ * handler consults it for committed pages before its access check. The
+ * frame layer installs a managed page below its VMA's logical protection
+ * (an unmaterialized page as PROT_NONE, a materialized page without
+ * write permission) and resolves the resulting faults in
+ * `inproc_handle_memfault`; reporting the logical protection instead
+ * would make the handler read such a fault as a fault on a valid,
+ * committed page and retry the faulting instruction forever. With the
+ * mode off the VMA protection is returned unchanged. */
+static pal_prot_flags_t pal_mem_bkeep_fault_prot_limit(uintptr_t addr,
+                                                       pal_prot_flags_t vma_prot) {
+    if (!inproc_is_enabled())
+        return vma_prot;
+    return vma_prot & inproc_pal_prot_limit(addr);
 }
 
 static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr, uintptr_t fill_addr,
@@ -1510,6 +1624,11 @@ int dump_vmas_in_range(uintptr_t begin, uintptr_t end, bool include_unmapped,
                      /*arg=*/NULL);
 }
 
+/* INPROC-0003-ALIGN: with patch 0005 enabled, the tree holds only the active
+ * process's records (plus LibOS-internal ones, which the filters above exclude), so
+ * this dump is inherently scoped to the calling process. `execve` relies on this;
+ * patch 0005 does not change the dump itself or the patch 0003 loading path that
+ * consumes its result. */
 int dump_all_vmas(bool include_unmapped, struct libos_vma_info** out_infos, size_t* out_count) {
     return dump_vmas_in_range(/*begin=*/0, /*end=*/UINTPTR_MAX, include_unmapped, out_infos,
                               out_count);
@@ -1534,6 +1653,10 @@ struct madvise_dontneed_ctx {
     int error;
 };
 
+/* Patch 0005: frame-layer discard for `madvise_dontneed_visitor`,
+ * defined with the frame layer below. */
+static void inproc_dontneed_discard(struct libos_vma* vma, uintptr_t begin, uintptr_t end);
+
 static bool madvise_dontneed_visitor(struct libos_vma* vma, void* visitor_arg) {
     assert(spinlock_is_locked(&vma_tree_lock));
 
@@ -1542,6 +1665,17 @@ static bool madvise_dontneed_visitor(struct libos_vma* vma, void* visitor_arg) {
     if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL)) {
         ctx->error = -EINVAL;
         return false;
+    }
+
+    if (inproc_is_enabled() && !vma->file && inproc_vma_managed(vma)) {
+        /* Managed anonymous range: discard at the frame layer instead
+         * of zeroing through the window (see inproc_dontneed_discard). */
+        uintptr_t start = MAX(ctx->begin, vma->begin);
+        uintptr_t end = MIN(ctx->end, vma->valid_end);
+        if (start < end) {
+            inproc_dontneed_discard(vma, start, end);
+        }
+        return true;
     }
 
     if (vma->file) {
@@ -2369,3 +2503,2183 @@ size_t get_total_memory_usage(void) {
      * memory, unmapped VMAs etc. */
     return MIN(total_memory_size, g_pal_public_state->mem_total);
 }
+
+/* ------------------------------------------------------------------------------------ */
+/* ------------------------------------------------------------------------------------ */
+/* In-enclave multi-process support (patch 0005).
+ *
+ * The `vma_tree` always holds the active process's VMA records plus the LibOS-internal
+ * ones. On a process switch, the outgoing process's records are detached onto its
+ * per-process list (`proc->inproc_detached_vmas`) and the incoming process's records are
+ * attached back. Private pages are managed by the frame layer:
+ *
+ * A frame is one page of content with a reference count, owned by the frame layer and
+ * never by a process image. Each private VMA carries a per-page frame table
+ * (`inproc_pages`, indexed from `inproc_anchor`); an entry is a frame id, the pinned
+ * zero frame (id 0: untouched anonymous content), or INPROC_ENTRY_FILE (a file page not
+ * yet snapshotted, whose content still comes from the file). A bitvector packed behind
+ * the table records which pages currently hold this process's content in the execution
+ * window ("materialized"). Explicitly shared mappings (MAP_SHARED) never enter this
+ * machinery: the class is taken from the mapping's own flags at establishment, and
+ * shared pages live in the shared zone under the registry in `libos_inproc.c`.
+ *
+ * Sharing rules (design section 5.3): a frame with more than one reference is shared.
+ * A shared page is never writable in a window and is never copied at switch time: a
+ * write must break the sharing before it can land, so a shared page's window copy is
+ * always identical to the frame. A write fault on a shared page breaks it (see
+ * `inproc_handle_memfault`): the writer gets a fresh frame, the old frame loses a
+ * reference, and the faulting instruction is re-executed; a writer that is already the
+ * frame's only owner is simply promoted (the window page becomes writable, no copy).
+ * Switch cost is proportional to what a run actually changed, not to the
+ * footprint. Switch-in materializes nothing: every page faults in on first
+ * touch through the fault path. Switch-out copies only dirty pages (pages
+ * written since their backing was last synced, tracked by a per-page dirty
+ * bit) plus frames that have no pool home yet; a page filled by the fault
+ * path is installed without write permission, so its first write faults
+ * back into the hook (promote, break or convert) and only then becomes
+ * dirty. A frame's pool home is a page of
+ * the global frame pool (the former per-process storage slots, now one pool); a frame
+ * whose content currently lives in its owner's window page has no pool home yet and
+ * gets one at switch-out. Frames are freed only when their last reference drops:
+ * mapping teardown, exec clear-out and process exit all just drop references.
+ *
+ * All frame-table and pool operations run under `g_frame_lock` (a leaf lock; the
+ * switch and fault paths take it with `vma_tree_lock` already held, never the other
+ * way round). */
+
+void inproc_pages_drop(struct libos_vma* vma);
+
+int bkeep_vma_set_inproc_shared(void* begin_addr) {
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma((uintptr_t)begin_addr);
+    int ret = -ENOENT;
+    if (vma && vma->begin == (uintptr_t)begin_addr) {
+        inproc_pages_drop(vma);
+        vma->inproc_kind = INPROC_VMA_SHARED;
+        ret = 0;
+    }
+    spinlock_unlock(&vma_tree_lock);
+    return ret;
+}
+
+#define INPROC_ENTRY_FILE (-1)
+
+struct inproc_frame {
+    uint32_t refcount;
+    /* Pool page index of the frame's home, or -1 while the content lives in the
+     * owning process's window page (only possible for an unshared frame whose owner
+     * is active or was never switched out since the frame was created). */
+    int32_t pool_page;
+    int32_t next_free;
+    /* A file frame (stage 2): the frame holds the content of one file page,
+     * shared through the (dentry, offset) cache below. A file frame's window
+     * pages are never writable, so its window content always equals the frame;
+     * a write always breaks to a private anonymous frame, even for a sole
+     * owner (the cache copy must stay the file's content for future
+     * adopters). */
+    bool is_file;
+};
+
+static spinlock_t g_frame_lock = INIT_SPINLOCK_UNLOCKED;
+static struct inproc_frame* g_frames;
+static size_t g_frames_len;
+static size_t g_frames_cap;
+static int32_t g_frame_freelist = -1;
+static uintptr_t g_pool_base;
+static size_t g_pool_pages;
+static uint8_t* g_pool_bitmap;
+static void* g_zero_page;
+
+/* File-frame cache (stage 2): file frames are keyed by (dentry, file offset),
+ * so any two processes mapping the same file page privately, fork-related or
+ * not, resolve to the same frame until a write breaks it. The dentry pointer
+ * is the file identity (dentries are the LibOS's canonical per-path objects;
+ * two opens of one path share one). An entry holds a dentry reference for its
+ * whole life, so the pointer stays valid and cannot be recycled by another
+ * file. The cache itself holds no frame reference: a frame lives by its VMA
+ * references only, and when the last one drops, the entry is marked dead
+ * (frame = -1) and the next adopter creates a fresh frame. Entries are
+ * arena-allocated and never freed (bounded by the number of distinct file
+ * pages ever cached). All cache operations run under `g_frame_lock`. */
+#define INPROC_FILE_CACHE_BUCKETS 1024
+
+struct inproc_file_cache_entry {
+    struct inproc_file_cache_entry* next;
+    struct libos_dentry* dentry; /* held reference */
+    uint64_t offset;
+    int32_t frame;               /* live frame id, or -1 when dead */
+};
+
+static struct inproc_file_cache_entry** g_file_cache;
+/* Serializes cache adoption (lookup, creation, fill) across the threads of
+ * the one active process; frame references are taken under `g_frame_lock`
+ * inside it. Lock order: vma_tree_lock, then this lock, then g_frame_lock. */
+static struct libos_lock g_file_cache_lock;
+
+/* The caller holds `g_frame_lock`. */
+static struct inproc_file_cache_entry* inproc_file_cache_find_locked(
+        struct libos_dentry* dent, uint64_t offset) {
+    if (!g_file_cache)
+        return NULL;
+    uintptr_t h = (uintptr_t)dent / 16 ^ (uintptr_t)(offset / PAGE_SIZE) * 2654435761u;
+    struct inproc_file_cache_entry* e = g_file_cache[h % INPROC_FILE_CACHE_BUCKETS];
+    for (; e; e = e->next) {
+        if (e->dentry == dent && e->offset == offset)
+            return e;
+    }
+    return NULL;
+}
+
+/* Frame-layer arena: all frame-layer bookkeeping memory (the per-VMA page
+ * tables, the frame table, the pool bitmap, the zero page) comes from a
+ * dedicated arena carved out of the storage zone at init, never from the
+ * LibOS heap. Several frame-layer operations run with `vma_tree_lock` held,
+ * and a LibOS heap allocation can grow the heap through the VMA bookkeeping
+ * itself, which self-deadlocks on that lock (bug 20). The arena is a
+ * boundary-tag free list over one PAL mapping made at init; after init it
+ * performs no PAL or heap calls at all. Arena operations run under
+ * `g_frame_lock` (the `_locked` variants assume the caller holds it). */
+struct inproc_arena_block {
+    size_t size;      /* Total block size including this header, multiple of 16. */
+    size_t prev_size; /* Size of the physically previous block, 0 for the first. */
+    bool is_free;
+    char pad[7];
+};
+
+static uintptr_t g_arena_base;
+static size_t g_arena_size;
+
+#define INPROC_ARENA_HDR sizeof(struct inproc_arena_block)
+
+static struct inproc_arena_block* inproc_arena_next(struct inproc_arena_block* b) {
+    uintptr_t next = (uintptr_t)b + b->size;
+    if (next >= g_arena_base + g_arena_size)
+        return NULL;
+    return (struct inproc_arena_block*)next;
+}
+
+/* The caller holds `g_frame_lock`. */
+static void* inproc_arena_alloc_locked(size_t size) {
+    size_t need = (INPROC_ARENA_HDR + size + 15) & ~(size_t)15;
+    if (need < INPROC_ARENA_HDR + 16)
+        need = INPROC_ARENA_HDR + 16;
+    struct inproc_arena_block* b = (struct inproc_arena_block*)g_arena_base;
+    while (b) {
+        if (b->is_free && b->size >= need) {
+            if (b->size - need >= INPROC_ARENA_HDR + 16) {
+                struct inproc_arena_block* nb =
+                    (struct inproc_arena_block*)((uintptr_t)b + need);
+                nb->size = b->size - need;
+                nb->prev_size = need;
+                nb->is_free = true;
+                struct inproc_arena_block* after = inproc_arena_next(nb);
+                if (after)
+                    after->prev_size = nb->size;
+                b->size = need;
+            }
+            b->is_free = false;
+            return (void*)((uintptr_t)b + INPROC_ARENA_HDR);
+        }
+        b = inproc_arena_next(b);
+    }
+    return NULL;
+}
+
+/* The caller holds `g_frame_lock`. */
+static void inproc_arena_free_locked(void* ptr) {
+    if (!ptr)
+        return;
+    struct inproc_arena_block* b =
+        (struct inproc_arena_block*)((uintptr_t)ptr - INPROC_ARENA_HDR);
+    b->is_free = true;
+    struct inproc_arena_block* next = inproc_arena_next(b);
+    if (next && next->is_free) {
+        b->size += next->size;
+        struct inproc_arena_block* after = inproc_arena_next(b);
+        if (after)
+            after->prev_size = b->size;
+        next = inproc_arena_next(b);
+    }
+    if (b->prev_size) {
+        struct inproc_arena_block* prev =
+            (struct inproc_arena_block*)((uintptr_t)b - b->prev_size);
+        if (prev->is_free) {
+            prev->size += b->size;
+            struct inproc_arena_block* after = inproc_arena_next(prev);
+            if (after)
+                after->prev_size = prev->size;
+        }
+    }
+}
+
+static void* inproc_arena_alloc(size_t size) {
+    spinlock_lock(&g_frame_lock);
+    void* p = inproc_arena_alloc_locked(size);
+    spinlock_unlock(&g_frame_lock);
+    return p;
+}
+
+static void inproc_arena_free(void* ptr) {
+    if (!ptr)
+        return;
+    spinlock_lock(&g_frame_lock);
+    inproc_arena_free_locked(ptr);
+    spinlock_unlock(&g_frame_lock);
+}
+
+int inproc_frames_init(void* pool_base, size_t pool_size) {
+    /* The frame pool takes the storage zone from its base, the arena the tail.
+     * The zone's base is the first page of per-process content storage: pool
+     * pages are unmapped or sealed whenever the LibOS is not copying through
+     * them, so a direct application access faults. The arena must stay mapped
+     * (the frame layer works through it on behalf of every process), so it
+     * cannot sit at the base (bug 25). */
+    size_t arena_size = pool_size / 16;
+    if (arena_size < 4 * 1024 * 1024)
+        arena_size = 4 * 1024 * 1024;
+    if (arena_size > 64 * 1024 * 1024)
+        arena_size = 64 * 1024 * 1024;
+    arena_size &= ~(size_t)(PAGE_SIZE - 1);
+    if (arena_size >= pool_size)
+        return -ENOMEM;
+    g_pool_base = (uintptr_t)pool_base;
+    g_pool_pages = (pool_size - arena_size) / PAGE_SIZE;
+    g_arena_base = g_pool_base + g_pool_pages * PAGE_SIZE;
+    g_arena_size = arena_size;
+    int ret = PalVirtualMemoryAlloc((void*)g_arena_base, g_arena_size,
+                                    PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret < 0)
+        return pal_to_unix_errno(ret);
+    struct inproc_arena_block* first = (struct inproc_arena_block*)g_arena_base;
+    first->size = g_arena_size;
+    first->prev_size = 0;
+    first->is_free = true;
+
+    g_pool_bitmap = inproc_arena_alloc_locked((g_pool_pages + 7) / 8);
+    g_frames_cap = 1024;
+    g_frames = inproc_arena_alloc_locked(g_frames_cap * sizeof(*g_frames));
+    g_zero_page = inproc_arena_alloc_locked(PAGE_SIZE);
+    g_file_cache = inproc_arena_alloc_locked(INPROC_FILE_CACHE_BUCKETS * sizeof(*g_file_cache));
+    if (!g_pool_bitmap || !g_frames || !g_zero_page || !g_file_cache)
+        return -ENOMEM;
+    memset(g_pool_bitmap, 0, (g_pool_pages + 7) / 8);
+    memset(g_zero_page, 0, PAGE_SIZE);
+    memset(g_file_cache, 0, INPROC_FILE_CACHE_BUCKETS * sizeof(*g_file_cache));
+    if (!create_lock(&g_file_cache_lock))
+        return -ENOMEM;
+    /* Frame 0 is the pinned zero frame. */
+    g_frames[0].refcount = UINT32_MAX;
+    g_frames[0].pool_page = -1;
+    g_frames[0].next_free = -1;
+    g_frames_len = 1;
+    return 0;
+}
+
+int inproc_frames_stats(size_t* out_frames, size_t* out_file_frames, size_t* out_pool_used,
+                        size_t* out_pool_pages) {
+    if (!g_frames)
+        return -ENODEV;
+    size_t frames = 0;
+    size_t file_frames = 0;
+    size_t pool_used = 0;
+    spinlock_lock(&g_frame_lock);
+    for (size_t i = 1; i < g_frames_len; i++) {
+        if (g_frames[i].refcount > 0) {
+            frames++;
+            if (g_frames[i].is_file)
+                file_frames++;
+        }
+    }
+    for (size_t i = 0; i < g_pool_pages; i++) {
+        if (g_pool_bitmap[i / 8] & (1u << (i % 8)))
+            pool_used++;
+    }
+    spinlock_unlock(&g_frame_lock);
+    *out_frames = frames;
+    *out_file_frames = file_frames;
+    *out_pool_used = pool_used;
+    *out_pool_pages = g_pool_pages;
+    return 0;
+}
+
+/* The caller holds `g_frame_lock`. */
+static int32_t inproc_pool_alloc_locked(void) {
+    for (size_t i = 0; i < g_pool_pages; i++) {
+        if (!(g_pool_bitmap[i / 8] & (1u << (i % 8)))) {
+            g_pool_bitmap[i / 8] |= (1u << (i % 8));
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+/* The caller holds `g_frame_lock`. */
+static void inproc_pool_free_locked(int32_t idx) {
+    g_pool_bitmap[idx / 8] &= ~(1u << (idx % 8));
+    (void)PalVirtualMemoryProtect((void*)(g_pool_base + (size_t)idx * PAGE_SIZE),
+                                  PAGE_SIZE, 0);
+}
+
+/* The caller holds `g_frame_lock`. The returned frame has reference count 0 and
+ * no pool home; the caller sets the reference count. */
+static int32_t inproc_frame_new_locked(void) {
+    int32_t id;
+    if (g_frame_freelist >= 0) {
+        id = g_frame_freelist;
+        g_frame_freelist = g_frames[id].next_free;
+    } else {
+        if (g_frames_len == g_frames_cap) {
+            size_t new_cap = g_frames_cap * 2;
+            struct inproc_frame* nf = inproc_arena_alloc_locked(new_cap * sizeof(*nf));
+            if (!nf)
+                return -1;
+            memcpy(nf, g_frames, g_frames_len * sizeof(*nf));
+            inproc_arena_free_locked(g_frames);
+            g_frames = nf;
+            g_frames_cap = new_cap;
+        }
+        id = (int32_t)g_frames_len++;
+    }
+    g_frames[id].refcount = 0;
+    g_frames[id].pool_page = -1;
+    g_frames[id].is_file = false;
+    return id;
+}
+
+/* The caller holds `g_frame_lock`. */
+static void inproc_frame_drop_locked(int32_t id) {
+    if (id <= 0)
+        return;
+    assert(g_frames[id].refcount > 0);
+    if (--g_frames[id].refcount == 0) {
+        if (g_frames[id].is_file && g_file_cache) {
+            /* Unlink the frame from the file cache: the entry stays (with its
+             * dentry reference) but names no frame, so the next adopter of
+             * the same file page creates a fresh frame. */
+            for (size_t b = 0; b < INPROC_FILE_CACHE_BUCKETS; b++) {
+                for (struct inproc_file_cache_entry* e = g_file_cache[b]; e; e = e->next) {
+                    if (e->frame == id)
+                        e->frame = -1;
+                }
+            }
+            g_frames[id].is_file = false;
+        }
+        if (g_frames[id].pool_page >= 0)
+            inproc_pool_free_locked(g_frames[id].pool_page);
+        g_frames[id].pool_page = -1;
+        g_frames[id].next_free = g_frame_freelist;
+        g_frame_freelist = id;
+    }
+}
+
+static bool inproc_frame_is_file(int32_t id) {
+    spinlock_lock(&g_frame_lock);
+    bool r = id > 0 && g_frames[id].is_file;
+    spinlock_unlock(&g_frame_lock);
+    return r;
+}
+
+static uint32_t inproc_frame_refcount(int32_t id) {
+    spinlock_lock(&g_frame_lock);
+    uint32_t rc = id > 0 ? g_frames[id].refcount : UINT32_MAX;
+    spinlock_unlock(&g_frame_lock);
+    return rc;
+}
+
+/* Copies the frame's pool-home content into the window page `w` (which the caller
+ * has made writable). A frame without a pool home holds its content in its owner's
+ * window page; materializing it for anyone else cannot occur (shared frames always
+ * have a pool home), so that case is a defensive zero-fill with a log line. */
+static int inproc_copy_from_frame(int32_t id, uintptr_t w) {
+    if (id == 0) {
+        memcpy((void*)w, g_zero_page, PAGE_SIZE);
+        return 0;
+    }
+    spinlock_lock(&g_frame_lock);
+    int32_t pp = g_frames[id].pool_page;
+    if (pp < 0) {
+        spinlock_unlock(&g_frame_lock);
+        log_error("inproc: materializing frame %d without a pool home", id);
+        memset((void*)w, 0, PAGE_SIZE);
+        return 0;
+    }
+    uintptr_t s = g_pool_base + (size_t)pp * PAGE_SIZE;
+    int ret = PalVirtualMemoryAlloc((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret == PAL_ERROR_STREAMEXIST)
+        ret = PalVirtualMemoryProtect((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret < 0) {
+        spinlock_unlock(&g_frame_lock);
+        return pal_to_unix_errno(ret);
+    }
+    memcpy((void*)w, (void*)s, PAGE_SIZE);
+    (void)PalVirtualMemoryProtect((void*)s, PAGE_SIZE, 0);
+    spinlock_unlock(&g_frame_lock);
+    return 0;
+}
+
+/* Copies the window page `w` into the frame's pool home, allocating the home first
+ * if the frame has none. */
+static int inproc_copy_to_frame(int32_t id, uintptr_t w) {
+    spinlock_lock(&g_frame_lock);
+    int32_t pp = g_frames[id].pool_page;
+    if (pp < 0) {
+        pp = inproc_pool_alloc_locked();
+        if (pp < 0) {
+            spinlock_unlock(&g_frame_lock);
+            return -ENOMEM;
+        }
+        g_frames[id].pool_page = pp;
+    }
+    uintptr_t s = g_pool_base + (size_t)pp * PAGE_SIZE;
+    int ret = PalVirtualMemoryAlloc((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret == PAL_ERROR_STREAMEXIST)
+        ret = PalVirtualMemoryProtect((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret < 0) {
+        spinlock_unlock(&g_frame_lock);
+        return pal_to_unix_errno(ret);
+    }
+    memcpy((void*)s, (void*)w, PAGE_SIZE);
+    (void)PalVirtualMemoryProtect((void*)s, PAGE_SIZE, 0);
+    spinlock_unlock(&g_frame_lock);
+    return 0;
+}
+
+/* Reads `vma`'s file page `idx` into `dest` (any writable page-sized buffer),
+ * zero-filling a short read's tail. */
+static int inproc_read_file_page(struct libos_vma* vma, size_t idx, uintptr_t dest) {
+    if (!vma->file || !vma->file->fs || !vma->file->fs->fs_ops ||
+            !vma->file->fs->fs_ops->read)
+        return -ENOSYS;
+    file_off_t pos = (file_off_t)(vma->offset + idx * PAGE_SIZE);
+    ssize_t r = vma->file->fs->fs_ops->read(vma->file, (void*)dest, PAGE_SIZE, &pos);
+    if (r < 0)
+        return (int)r;
+    if ((size_t)r < PAGE_SIZE)
+        memset((void*)(dest + r), 0, PAGE_SIZE - (size_t)r);
+    return 0;
+}
+
+/* Fills the (writable) window page `w` with the content of `vma`'s page `idx`
+ * entry: the zero page, the file (for INPROC_ENTRY_FILE), or the entry's frame. */
+static bool inproc_dirty_get(struct libos_vma* vma, size_t idx);
+
+/* A file page's shared truth is the raw file page, but a mapping's
+ * view of it can end inside the page: the part past the boundary is
+ * zero-fill. The boundary is the record's valid end, lowered by the
+ * ELF loader's recorded segment data end (`trusted_data_end`) when
+ * one is set: an ELF segment's BSS tail is the measured case, where
+ * the segment's last page holds the following sections' bytes in
+ * the file and a fill that installs them hands the process garbage
+ * where it expects zeros (the second exec'd child's ld.so took its
+ * rtld allocator state from those bytes). Applied on the window
+ * side of every fill, after the content lands; the frame keeps the
+ * raw page, since another mapping of the same file page may have a
+ * longer valid part. The trusted fill applies the same rule
+ * through the same recorded end. */
+static void inproc_fill_apply_view(struct libos_vma* vma, uintptr_t page) {
+    uintptr_t valid = vma->valid_end;
+    /* The recorded data end bounds only the page that contains it
+     * (the trusted fill applies it the same way): the field is
+     * copied into sibling records by `split_vma`, and a page past
+     * the end belongs to a later segment or mapping whose content
+     * is the file's. A segment's pages past that page are a separate
+     * anonymous record (the loader maps the BSS tail apart), so no
+     * fill of this record can owe them zeros. */
+    if (vma->trusted_data_end && vma->trusted_data_end >= page &&
+            vma->trusted_data_end < page + PAGE_SIZE)
+        valid = vma->trusted_data_end;
+    if (valid >= page + PAGE_SIZE)
+        return;
+    uintptr_t from = MAX(valid, page);
+    memset((void*)from, 0, page + PAGE_SIZE - from);
+}
+
+static int inproc_fill_page(struct libos_vma* vma, size_t idx, uintptr_t w) {
+    int32_t entry = vma->inproc_pages[idx];
+    int ret;
+    if (entry == INPROC_ENTRY_FILE)
+        ret = inproc_read_file_page(vma, idx, w);
+    else
+        ret = inproc_copy_from_frame(entry, w);
+    /* The view clip applies only to file-sourced content (the file
+     * itself or a shared cache frame): a private frame holds this
+     * process's own view of the page, BSS writes included, and
+     * clipping it would destroy exactly what the frame preserved. */
+    if (ret == 0 && (entry == INPROC_ENTRY_FILE ||
+                     (entry > 0 && inproc_frame_is_file(entry))))
+        inproc_fill_apply_view(vma, w);
+    return ret;
+}
+
+enum inproc_adopt_result {
+    ADOPT_HIT,     /* the page's entry now names an existing live cache frame */
+    ADOPT_CREATED, /* the page's entry now names a cache frame filled by us */
+    ADOPT_PRIVATE, /* the page's entry now names a fresh private frame */
+    ADOPT_FAILED,  /* the page's entry is unchanged */
+};
+
+
+
+
+/* Creates a cache frame for (vma's file, idx) and its cache entry if needed,
+ * with the frame referenced once by the caller-to-be. The caller holds
+ * `g_file_cache_lock` and fills the frame before any other adopter can see
+ * it (adoption is serialized by the same lock). On failure the partial
+ * state is rolled back. */
+static int32_t inproc_file_cache_create(struct libos_vma* vma, size_t idx,
+                                        struct inproc_file_cache_entry** out_entry) {
+    struct libos_dentry* dent = vma->file->dentry;
+    uint64_t offset = vma->offset + idx * PAGE_SIZE;
+
+    struct inproc_file_cache_entry* e = NULL;
+    spinlock_lock(&g_frame_lock);
+    e = inproc_file_cache_find_locked(dent, offset);
+    spinlock_unlock(&g_frame_lock);
+    if (!e) {
+        e = inproc_arena_alloc(sizeof(*e));
+        if (!e)
+            return -ENOMEM;
+        e->dentry = dent;
+        get_dentry(dent);
+        e->offset = offset;
+        e->frame = -1;
+        spinlock_lock(&g_frame_lock);
+        uintptr_t h = (uintptr_t)dent / 16 ^ (uintptr_t)(offset / PAGE_SIZE) * 2654435761u;
+        size_t b = h % INPROC_FILE_CACHE_BUCKETS;
+        e->next = g_file_cache[b];
+        g_file_cache[b] = e;
+        spinlock_unlock(&g_frame_lock);
+    }
+
+    spinlock_lock(&g_frame_lock);
+    int32_t f = inproc_frame_new_locked();
+    if (f >= 0) {
+        g_frames[f].refcount = 1;
+        g_frames[f].pool_page = -1;
+        g_frames[f].is_file = true;
+        e->frame = f;
+    }
+    spinlock_unlock(&g_frame_lock);
+    if (f < 0)
+        return -ENOMEM;
+    *out_entry = e;
+    return f;
+}
+
+
+
+/* Rolls back a cache frame created by `inproc_file_cache_create` whose fill
+ * failed or whose content the adopter cannot use. The caller holds
+ * `g_file_cache_lock`. */
+static void inproc_file_cache_retire(struct inproc_file_cache_entry* e, int32_t frame) {
+    spinlock_lock(&g_frame_lock);
+    if (e->frame == frame)
+        e->frame = -1;
+    inproc_frame_drop_locked(frame);
+    spinlock_unlock(&g_frame_lock);
+}
+
+/* Stores frame `f` into `vma`'s table slot `idx` if it still names the file,
+ * dropping nothing. Returns false when the slot was resolved concurrently
+ * (the caller then drops its own reference). Adoption runs without
+ * `vma_tree_lock` (its file reads may allocate from the LibOS heap, whose
+ * growth takes that lock: the bug 20 class), so the table is only touched
+ * under the lock, here and in the caller's re-verification. */
+static bool inproc_file_adopt_store(struct libos_vma* vma, size_t idx, int32_t f) {
+    spinlock_lock(&vma_tree_lock);
+    bool ok = vma->inproc_pages && idx < vma->inproc_pages_len &&
+              vma->inproc_pages[idx] == INPROC_ENTRY_FILE;
+    if (ok)
+        vma->inproc_pages[idx] = f;
+    spinlock_unlock(&vma_tree_lock);
+    return ok;
+}
+
+/* Switch-out resolution: a materialized file page of a non-writable
+ * VMA (populated by the stock machinery at mmap or exec time, so the
+ * fault path may never see it) is identical to the file's content,
+ * and is resolved to the shared cache frame here, filling a new
+ * cache frame from the window page itself. The caller never passes
+ * the VMA's last page: an ELF segment's loader zeroes that page's
+ * tail beyond the segment's file size, so its window content is the
+ * owner's adjusted view, not the file's content. Without this, pages
+ * that are only ever touched inside one residency never resolve to
+ * the cache at all and every process keeps a private copy. Called
+ * with `vma_tree_lock` held (the switch-out walk): uses only the
+ * arena, the frame table and PAL calls, never a file read or a
+ * LibOS heap allocation (the bug 20 class). On failure the entry is
+ * left naming the file, and the fault path resolves it later. */
+static bool inproc_file_adopt_window(struct libos_vma* vma, size_t idx, uintptr_t w) {
+    struct libos_dentry* dent = vma->file->dentry;
+    uint64_t offset = vma->offset + idx * PAGE_SIZE;
+
+    lock(&g_file_cache_lock);
+    spinlock_lock(&g_frame_lock);
+    struct inproc_file_cache_entry* e = inproc_file_cache_find_locked(dent, offset);
+    int32_t f = e ? e->frame : -1;
+    if (f >= 0)
+        g_frames[f].refcount++;
+    spinlock_unlock(&g_frame_lock);
+    if (f >= 0) {
+        vma->inproc_pages[idx] = f;
+        unlock(&g_file_cache_lock);
+        return true;
+    }
+    struct inproc_file_cache_entry* ne = NULL;
+    f = inproc_file_cache_create(vma, idx, &ne);
+    if (f < 0) {
+        unlock(&g_file_cache_lock);
+        return false;
+    }
+    bool ok = inproc_copy_to_frame(f, w) == 0;
+    if (ok) {
+        vma->inproc_pages[idx] = f;
+    } else {
+        inproc_file_cache_retire(ne, f);
+    }
+    unlock(&g_file_cache_lock);
+    return ok;
+}
+
+/* Fills frame `f`'s pool home with `vma`'s file page `idx`, allocating
+ * the home first if the frame has none. The caller holds
+ * `g_file_cache_lock`, which serializes cache fills: a frame becomes
+ * visible to other adopters only once its creator releases that lock,
+ * so no adopter can observe a half-filled frame. The read itself runs
+ * without `g_frame_lock` (only the home allocation takes it). */
+static int inproc_fill_frame_from_file(struct libos_vma* vma, size_t idx, int32_t f) {
+    spinlock_lock(&g_frame_lock);
+    int32_t pp = g_frames[f].pool_page;
+    if (pp < 0) {
+        pp = inproc_pool_alloc_locked();
+        if (pp >= 0)
+            g_frames[f].pool_page = pp;
+    }
+    spinlock_unlock(&g_frame_lock);
+    if (pp < 0)
+        return -ENOMEM;
+    uintptr_t s = g_pool_base + (size_t)pp * PAGE_SIZE;
+    int ret = PalVirtualMemoryAlloc((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret == PAL_ERROR_STREAMEXIST)
+        ret = PalVirtualMemoryProtect((void*)s, PAGE_SIZE, PAL_PROT_READ | PAL_PROT_WRITE);
+    if (ret < 0)
+        return pal_to_unix_errno(ret);
+    int r = inproc_read_file_page(vma, idx, s);
+    (void)PalVirtualMemoryProtect((void*)s, PAGE_SIZE, 0);
+    return r;
+}
+
+/* Fault-path adoption: resolves `vma`'s file page `idx` to the shared
+ * cache frame and stores the frame into the page's table slot, creating
+ * and filling the frame (from the file, into its pool home) when the
+ * cache has none yet, so unrelated processes mapping the same file page
+ * share one frame. The resolved frame is returned in `frame_out` on
+ * ADOPT_HIT and ADOPT_CREATED.
+ *
+ * Adoption never touches the window page. It used to copy the frame
+ * content into the window here, inside the caller's dropped-lock
+ * window: a sibling thread filling the same page concurrently could
+ * complete its own fill meanwhile, and its closing protect (which
+ * strips write for a file frame) then landed under this copy, whose
+ * write faulted inside the sibling's own fault handling, where the
+ * fault is undeliverable and the host kills the loader. The window
+ * copy is the caller's job, under `vma_tree_lock`, after it re-checks
+ * the materialized bit. Called WITHOUT `vma_tree_lock` (see
+ * `inproc_file_adopt_store`). */
+static enum inproc_adopt_result inproc_file_adopt_fault(struct libos_vma* vma, size_t idx,
+                                                        int32_t* frame_out) {
+    if (!vma->file || !vma->file->dentry)
+        return ADOPT_FAILED;
+    struct libos_dentry* dent = vma->file->dentry;
+    uint64_t offset = vma->offset + idx * PAGE_SIZE;
+
+    lock(&g_file_cache_lock);
+    spinlock_lock(&g_frame_lock);
+    struct inproc_file_cache_entry* e = inproc_file_cache_find_locked(dent, offset);
+    int32_t f = e ? e->frame : -1;
+    if (f >= 0)
+        g_frames[f].refcount++;
+    spinlock_unlock(&g_frame_lock);
+    if (f >= 0) {
+        /* The frame is complete: its creator filled it under this
+         * same lock before the frame could be observed here. */
+        if (inproc_file_adopt_store(vma, idx, f)) {
+            *frame_out = f;
+            unlock(&g_file_cache_lock);
+            return ADOPT_HIT;
+        }
+        spinlock_lock(&g_frame_lock);
+        inproc_frame_drop_locked(f);
+        spinlock_unlock(&g_frame_lock);
+        unlock(&g_file_cache_lock);
+        return ADOPT_FAILED;
+    }
+
+    struct inproc_file_cache_entry* ne = NULL;
+    f = inproc_file_cache_create(vma, idx, &ne);
+    if (f < 0) {
+        unlock(&g_file_cache_lock);
+        return ADOPT_FAILED;
+    }
+    enum inproc_adopt_result res = ADOPT_FAILED;
+    if (inproc_fill_frame_from_file(vma, idx, f) == 0 &&
+            inproc_file_adopt_store(vma, idx, f)) {
+        *frame_out = f;
+        res = ADOPT_CREATED;
+    } else {
+        inproc_file_cache_retire(ne, f);
+    }
+    unlock(&g_file_cache_lock);
+    return res;
+}
+
+
+static size_t inproc_vma_npages(struct libos_vma* vma) {
+    return (vma->end - vma->begin) / PAGE_SIZE;
+}
+
+static uint8_t* inproc_mat_bits(struct libos_vma* vma) {
+    return (uint8_t*)(vma->inproc_pages + vma->inproc_pages_len);
+}
+
+static bool inproc_mat_get(struct libos_vma* vma, size_t idx) {
+    return !!(inproc_mat_bits(vma)[idx / 8] & (1u << (idx % 8)));
+}
+
+static void inproc_mat_set(struct libos_vma* vma, size_t idx, bool on) {
+    if (on)
+        inproc_mat_bits(vma)[idx / 8] |= (1u << (idx % 8));
+    else
+        inproc_mat_bits(vma)[idx / 8] &= ~(1u << (idx % 8));
+}
+
+/* The dirty bitvector, packed behind the materialized bitvector: a page is
+ * dirty when its window content may be newer than its frame's pool home (or
+ * its entry names no frame yet and the content lives only in the window).
+ * Pages start dirty (a page populated by the stock machinery is assumed
+ * diverged until the frame layer itself fills it cleanly); the fault path
+ * clears the bit when it fills a page from its frame, the file or the zero
+ * page, and sets it whenever it hands out write access to a page whose
+ * backing is already synced. Switch-out copies only dirty pages (plus
+ * frames that have no pool home yet), which is what keeps the switch cost
+ * proportional to the pages a run actually wrote, not to the footprint. */
+static uint8_t* inproc_dirty_bits(struct libos_vma* vma) {
+    return inproc_mat_bits(vma) + (vma->inproc_pages_len + 7) / 8;
+}
+
+static bool inproc_dirty_get(struct libos_vma* vma, size_t idx) {
+    return !!(inproc_dirty_bits(vma)[idx / 8] & (1u << (idx % 8)));
+}
+
+static void inproc_dirty_set(struct libos_vma* vma, size_t idx, bool on) {
+    if (on)
+        inproc_dirty_bits(vma)[idx / 8] |= (1u << (idx % 8));
+    else
+        inproc_dirty_bits(vma)[idx / 8] &= ~(1u << (idx % 8));
+}
+
+/* Ensures `vma`'s frame table matches its current geometry. A fresh table defaults
+ * every page to the zero frame (anonymous) or INPROC_ENTRY_FILE (file-backed), and
+ * probes which pages the stock machinery has already populated in the window
+ * (their content is live and must be preserved): a protection raise to PAL_PROT_READ
+ * succeeds exactly on present pages, the recorded protection is restored right
+ * after. When the geometry changed under an existing table (stack growth, in-place
+ * shrink), the entries are carried over by address and the ones falling outside
+ * are dropped. Only called for the active process's VMAs. */
+
+/* The presence probe: marks the materialized bit of every page of `table`
+ * that the stock machinery has already populated in the window. The caller
+ * guarantees the record's protection is not PROT_NONE (a PROT_NONE page
+ * probes as present at the host but holds no accessible content, bug 21). */
+static void inproc_probe_table(struct libos_vma* vma, int32_t* table, size_t npages,
+                               bool skip_file) {
+    uint8_t bv[512 / 8];
+    size_t marked = 0;
+    for (size_t base = 0; base < npages; base += 512) {
+        size_t chunk = MIN(npages - base, (size_t)512);
+        memset(bv, 0, sizeof(bv));
+        PalGetLazyCommitPages(vma->begin + base * PAGE_SIZE, chunk * PAGE_SIZE, bv);
+        for (size_t k = 0; k < chunk; k++) {
+            if (bv[k / 8] & (1u << (k % 8)))
+                continue; /* lazily committed: no content */
+            size_t i = base + k;
+            uintptr_t w = vma->begin + i * PAGE_SIZE;
+            /* On the reprobe of a table created at PROT_NONE
+             * (`skip_file`), a file page is not probe-marked: a file
+             * mapping made at PROT_NONE is never populated by the
+             * emulated mmap and a later mprotect does not populate it
+             * either, so host presence would mark the page materialized
+             * over zero content. Such pages resolve through the fault
+             * fill, which reads the file. Tables created at a real
+             * protection probe file pages normally: the emulated mmap
+             * populated them, and a page written while writable since
+             * (relocation output) is preserved exactly through its
+             * materialized bit. */
+            if (skip_file && table[i] == INPROC_ENTRY_FILE)
+                continue;
+            if (PalVirtualMemoryProtect((void*)w, PAGE_SIZE, PAL_PROT_READ) == 0) {
+                ((uint8_t*)(table + npages))[i / 8] |= (1u << (i % 8));
+                marked++;
+                (void)PalVirtualMemoryProtect((void*)w, PAGE_SIZE,
+                                              LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+            }
+        }
+    }
+}
+
+static int inproc_pages_ensure(struct libos_vma* vma) {
+    size_t npages = inproc_vma_npages(vma);
+    if (vma->inproc_pages && vma->inproc_anchor == vma->begin &&
+            vma->inproc_pages_len == npages)
+        return 0;
+
+    size_t bytes = npages * sizeof(int32_t) + 2 * ((npages + 7) / 8);
+    int32_t* table = inproc_arena_alloc(bytes);
+    if (!table)
+        return -ENOMEM;
+    int32_t def = vma->file ? INPROC_ENTRY_FILE : 0;
+    for (size_t i = 0; i < npages; i++)
+        table[i] = def;
+    memset(table + npages, 0, (npages + 7) / 8);
+    /* Dirty bits default to set: a page this table has not seen the frame
+     * layer fill is assumed to hold diverged window content. */
+    memset((uint8_t*)(table + npages) + (npages + 7) / 8, 0xFF, (npages + 7) / 8);
+
+    if (!vma->inproc_pages) {
+        /* Fresh table: probe page presence in the window. A PROT_NONE VMA's
+         * pages are never probed: a host-mapped guard page probes as present
+         * but holds no accessible content, and copying it faults (bug 21).
+         * Pages the PAL reports
+         * as lazily committed (patch 0002) hold no content and are skipped
+         * without a probe; outside EDMM every page reports committed, so the
+         * protection probe is the presence test there. A table created while
+         * the protection is still PROT_NONE (the user stack is built that
+         * way: `allocate_stack`'s own `bkeep_mprotect` ensures the table
+         * before the protection lands) is marked unprobed instead; the probe
+         * then runs at switch-out, once the protection is real. */
+        if (vma->prot) {
+            inproc_probe_table(vma, table, npages, /*skip_file=*/false);
+            vma->inproc_table_unprobed = false;
+        } else {
+            vma->inproc_table_unprobed = true;
+        }
+        vma->inproc_pages = table;
+        vma->inproc_anchor = vma->begin;
+        vma->inproc_pages_len = npages;
+        return 0;
+    }
+
+    if (vma->inproc_pages) {
+        /* The geometry drifted (stack or brk adjustment): pages the old table
+         * did not cover may have been populated by the stock machinery in the
+         * meantime, so probe their presence like the fresh-table path does.
+         * The carry loop below overwrites the probed bits for pages the old
+         * table did cover, whose bits are authoritative. */
+        int32_t* old = vma->inproc_pages;
+        size_t old_len = vma->inproc_pages_len;
+        uintptr_t old_anchor = vma->inproc_anchor;
+        if (vma->prot && PalPageProtectSupported()) {
+            /* Probe only pages the old table did not cover. A covered page
+             * may be sealed by the frame layer while this process is
+             * resident (its host mapping is PROT_NONE by design, which the
+             * protect test reads as present), and probing it would restore
+             * the VMA protection afterwards, silently unsealing it with its
+             * switch-in zero content while the carry loop below records
+             * the page unmaterialized from the old table. The old table's
+             * bits are authoritative for covered pages; never touch their
+             * host protection here. */
+            for (size_t i = 0; i < npages; i++) {
+                uintptr_t w = vma->begin + i * PAGE_SIZE;
+                if (w >= old_anchor && w < old_anchor + old_len * PAGE_SIZE)
+                    continue;
+                if (PalVirtualMemoryProtect((void*)w, PAGE_SIZE, PAL_PROT_READ) == 0) {
+                    ((uint8_t*)(table + npages))[i / 8] |= (1u << (i % 8));
+                    (void)PalVirtualMemoryProtect((void*)w, PAGE_SIZE,
+                                                  LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+                }
+            }
+        }
+        vma->inproc_table_unprobed = !vma->prot;
+        uint8_t* old_bits = (uint8_t*)(old + old_len);
+        uint8_t* old_dirty = old_bits + (old_len + 7) / 8;
+        uint8_t* new_dirty = (uint8_t*)(table + npages) + (npages + 7) / 8;
+        for (size_t i = 0; i < old_len; i++) {
+            uintptr_t addr = old_anchor + i * PAGE_SIZE;
+            if (addr >= vma->begin && addr < vma->end) {
+                size_t ni = (addr - vma->begin) / PAGE_SIZE;
+                table[ni] = old[i];
+                if (old_bits[i / 8] & (1u << (i % 8)))
+                    ((uint8_t*)(table + npages))[ni / 8] |= (1u << (ni % 8));
+                else
+                    ((uint8_t*)(table + npages))[ni / 8] &= ~(1u << (ni % 8));
+                if (old_dirty[i / 8] & (1u << (i % 8)))
+                    new_dirty[ni / 8] |= (1u << (ni % 8));
+                else
+                    new_dirty[ni / 8] &= ~(1u << (ni % 8));
+            } else if (old[i] > 0) {
+                spinlock_lock(&g_frame_lock);
+                inproc_frame_drop_locked(old[i]);
+                spinlock_unlock(&g_frame_lock);
+            }
+        }
+        inproc_arena_free(old);
+    }
+    vma->inproc_pages = table;
+    vma->inproc_anchor = vma->begin;
+    vma->inproc_pages_len = npages;
+    return 0;
+}
+
+/* Patch 0005: discard the intersection of [begin, end) with `vma` at the
+ * frame layer, for `madvise_dontneed_visitor`. The stock visitor zeroes
+ * anonymous ranges by writing to them; a managed page that was sealed at
+ * switch-in faults on that write, and the fault handler needs
+ * `vma_tree_lock`, which the traversal already holds: the write
+ * self-deadlocks (measured: a thread exiting after its process was
+ * switched out and back in hangs forever in glibc's exit-time
+ * MADV_DONTNEED over its own stack). Discarding at the frame layer has
+ * exactly the DONTNEED semantics (the pages read as zero afterwards)
+ * and touches no user memory: a referenced frame is dropped, the entry
+ * resets to the zero page, the dirty bit clears, and a materialized
+ * window page is sealed so the next access faults in and fills zeros.
+ * Runs under `vma_tree_lock`; takes `g_frame_lock` inside, the same
+ * nesting order as the fault handler. */
+static void inproc_dontneed_discard(struct libos_vma* vma, uintptr_t begin, uintptr_t end) {
+    assert(spinlock_is_locked(&vma_tree_lock));
+
+    if (inproc_pages_ensure(vma) < 0)
+        return;
+
+    size_t first = (begin - vma->begin) / PAGE_SIZE;
+    size_t last = (end - vma->begin) / PAGE_SIZE;
+    for (size_t i = first; i < last; i++) {
+        int32_t entry = vma->inproc_pages[i];
+        if (entry > 0) {
+            spinlock_lock(&g_frame_lock);
+            inproc_frame_drop_locked(entry);
+            spinlock_unlock(&g_frame_lock);
+            vma->inproc_pages[i] = 0;
+        }
+        inproc_dirty_set(vma, i, false);
+        if (inproc_mat_get(vma, i)) {
+            inproc_mat_set(vma, i, false);
+            (void)PalVirtualMemoryProtect((void*)(vma->begin + i * PAGE_SIZE),
+                                          PAGE_SIZE, 0);
+        }
+    }
+}
+
+/* Drops the frame references of `vma`'s table and frees it. Called when a record
+ * stops describing a private mapping (record freed, converted to shared). */
+void inproc_pages_drop(struct libos_vma* vma) {
+    if (!vma->inproc_pages)
+        return;
+    /* A frame whose content still lives in this process's window page (no
+     * pool home) and which other processes also reference must be pooled
+     * before the reference here is dropped: the window page is about to
+     * stop holding the frame's only copy. (A homless frame with a single
+     * reference dies with this table, as it should.) */
+    for (size_t i = 0; i < vma->inproc_pages_len; i++) {
+        int32_t entry = vma->inproc_pages[i];
+        if (entry <= 0 || inproc_frame_is_file(entry) || !inproc_mat_get(vma, i))
+            continue;
+        spinlock_lock(&g_frame_lock);
+        bool homeless_shared = g_frames[entry].pool_page < 0 &&
+                               g_frames[entry].refcount >= 2;
+        spinlock_unlock(&g_frame_lock);
+        if (homeless_shared)
+            (void)inproc_copy_to_frame(entry, vma->begin + i * PAGE_SIZE);
+    }
+    spinlock_lock(&g_frame_lock);
+    for (size_t i = 0; i < vma->inproc_pages_len; i++) {
+        if (vma->inproc_pages[i] > 0)
+            inproc_frame_drop_locked(vma->inproc_pages[i]);
+    }
+    spinlock_unlock(&g_frame_lock);
+    inproc_arena_free(vma->inproc_pages);
+    vma->inproc_pages = NULL;
+    vma->inproc_pages_len = 0;
+    vma->inproc_table_unprobed = false;
+}
+
+/* Splits `old_vma`'s frame table at `addr` (the split point of `split_vma`, which
+ * has already adjusted the ranges: `old_vma` now covers [begin, addr), `new_vma`
+ * covers [addr, end)). Entries are partitioned by address: the left part stays
+ * with `old_vma`, the right part moves to `new_vma`; entries whose address falls
+ * outside both (possible only if the table's geometry had drifted) are dropped.
+ * Reference counts of moved entries do not change. */
+static void inproc_pages_split(struct libos_vma* old_vma, struct libos_vma* new_vma,
+                               uintptr_t addr) {
+    if (!old_vma->inproc_pages)
+        return;
+    int32_t* old = old_vma->inproc_pages;
+    size_t old_len = old_vma->inproc_pages_len;
+    uintptr_t old_anchor = old_vma->inproc_anchor;
+    uint8_t* old_bits = (uint8_t*)(old + old_len);
+    uint8_t* old_dirty = old_bits + (old_len + 7) / 8;
+
+    size_t llen = (addr - old_vma->begin) / PAGE_SIZE;
+    size_t rlen = (new_vma->end - addr) / PAGE_SIZE;
+    int32_t* lt = inproc_arena_alloc(llen * sizeof(int32_t) + 2 * ((llen + 7) / 8));
+    int32_t* rt = inproc_arena_alloc(rlen * sizeof(int32_t) + 2 * ((rlen + 7) / 8));
+    if (!lt || !rt) {
+        log_error("inproc: out of memory splitting a frame table");
+        inproc_arena_free(lt);
+        inproc_arena_free(rt);
+        inproc_pages_drop(old_vma);
+        return;
+    }
+    int32_t ldef = old_vma->file ? INPROC_ENTRY_FILE : 0;
+    int32_t rdef = new_vma->file ? INPROC_ENTRY_FILE : 0;
+    for (size_t i = 0; i < llen; i++)
+        lt[i] = ldef;
+    for (size_t i = 0; i < rlen; i++)
+        rt[i] = rdef;
+    memset(lt + llen, 0, (llen + 7) / 8);
+    memset(rt + rlen, 0, (rlen + 7) / 8);
+    memset((uint8_t*)(lt + llen) + (llen + 7) / 8, 0xFF, (llen + 7) / 8);
+    memset((uint8_t*)(rt + rlen) + (rlen + 7) / 8, 0xFF, (rlen + 7) / 8);
+
+    for (size_t i = 0; i < old_len; i++) {
+        uintptr_t a = old_anchor + i * PAGE_SIZE;
+        bool mat = !!(old_bits[i / 8] & (1u << (i % 8)));
+        bool dirty = !!(old_dirty[i / 8] & (1u << (i % 8)));
+        if (a >= old_vma->begin && a < addr) {
+            size_t ni = (a - old_vma->begin) / PAGE_SIZE;
+            lt[ni] = old[i];
+            if (mat)
+                ((uint8_t*)(lt + llen))[ni / 8] |= (1u << (ni % 8));
+            if (!dirty)
+                ((uint8_t*)(lt + llen) + (llen + 7) / 8)[ni / 8] &= ~(1u << (ni % 8));
+        } else if (a >= addr && a < new_vma->end) {
+            size_t ni = (a - addr) / PAGE_SIZE;
+            rt[ni] = old[i];
+            if (mat)
+                ((uint8_t*)(rt + rlen))[ni / 8] |= (1u << (ni % 8));
+            if (!dirty)
+                ((uint8_t*)(rt + rlen) + (rlen + 7) / 8)[ni / 8] &= ~(1u << (ni % 8));
+        } else if (old[i] > 0) {
+            spinlock_lock(&g_frame_lock);
+            inproc_frame_drop_locked(old[i]);
+            spinlock_unlock(&g_frame_lock);
+        }
+    }
+    inproc_arena_free(old);
+    old_vma->inproc_pages = lt;
+    old_vma->inproc_anchor = old_vma->begin;
+    old_vma->inproc_pages_len = llen;
+    new_vma->inproc_pages = rt;
+    new_vma->inproc_anchor = addr;
+    new_vma->inproc_pages_len = rlen;
+}
+
+/* Gives `vma`'s materialized page `idx` a fresh private frame whose content is the
+ * current window page, dropping the page's previous frame reference. The window
+ * page itself is untouched (the new frame's content lives there until switch-out).
+ * The caller holds `vma_tree_lock`. */
+static int inproc_break_page(struct libos_vma* vma, size_t idx) {
+    int32_t old = vma->inproc_pages[idx];
+    spinlock_lock(&g_frame_lock);
+    int32_t nf = inproc_frame_new_locked();
+    if (nf < 0) {
+        spinlock_unlock(&g_frame_lock);
+        return -ENOMEM;
+    }
+    g_frames[nf].refcount = 1;
+    g_frames[nf].pool_page = -1;
+    if (old > 0)
+        inproc_frame_drop_locked(old);
+    spinlock_unlock(&g_frame_lock);
+    vma->inproc_pages[idx] = nf;
+    return 0;
+}
+
+/* The memory-fault hook for the frame layer, called from the LibOS memfault upcall
+ * before the stock signal classification. Returns true when the fault is resolved
+ * and the faulting instruction may be re-executed. Only faults of the active
+ * process on its own private VMAs are candidates:
+ * - a fault on a materialized shared page of a writable VMA is a write fault by
+ *   construction (shared pages are installed readable but never writable): it is
+ *   resolved by the CoW break, or by promotion when this process is the frame's
+ *   only remaining owner;
+ * - a fault on an unmaterialized page materializes it (content from its frame or
+ *   the file), with the VMA protection minus write permission when the entry is
+ *   shared, so a write re-faults into the break above;
+ * - a read or fetch fault on a materialized page whose VMA permits the access
+ *   is already satisfied by the installed page (the stale half of a first-touch
+ *   race between sibling threads: the fault was taken while the page was
+ *   unmaterialized, a sibling's fill landed first);
+ * - anything else is a genuine fault and keeps the stock path. */
+void inproc_prepare_pal_buffer(const void* addr_, size_t len, bool writable) {
+    if (!inproc_is_enabled() || len == 0)
+        return;
+    struct libos_thread* cur_thread = get_cur_thread();
+    if (!cur_thread || !cur_thread->process)
+        return;
+    if (cur_thread->inproc_fill_depth > 0)
+        return;
+    uintptr_t addr = (uintptr_t)addr_;
+    uintptr_t first = addr & ~(uintptr_t)(PAGE_SIZE - 1);
+    uintptr_t last = (addr + len - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    for (uintptr_t page = first;; page += PAGE_SIZE) {
+/* The first pass materializes the page if it is unmaterialized.
+         * The second pass (a PAL write into the buffer) drives the hook's
+         * write path on the now-materialized page: promotion for a sole
+         * owner, a CoW break for a shared or file-backed page, so the
+         * PAL's write lands in a private writable page and cannot diverge
+         * a shared frame silently. The hook declines pages that are not
+         * this process's managed user memory (and pages of VMAs without
+         * write permission, where the PAL call keeps the stock EFAULT). */
+        (void)inproc_handle_memfault(page, /*fault_err=*/0);
+        if (writable)
+            (void)inproc_handle_memfault(page, INPROC_FAULT_WRITE);
+        if (page == last)
+            break;
+    }
+}
+
+/* Stores the out parameters for a page that a sibling thread has
+ * already materialized while this thread's fill was in its
+ * dropped-lock window: the entry the page's table slot now names and
+ * the protection the sibling's fill installed for it, by the same
+ * rule the fill tail below applies. Called with `vma_tree_lock`
+ * held. */
+static void inproc_fill_outs_satisfied(struct libos_vma* vma, size_t idx, int32_t* entry_out,
+                                       int* prot_out) {
+    int32_t cur = vma->inproc_pages[idx];
+    int prot = vma->prot;
+    if (cur == 0 || (cur > 0 && (inproc_frame_refcount(cur) >= 2 ||
+                                 inproc_frame_is_file(cur))))
+        prot &= ~PROT_WRITE;
+    *entry_out = cur;
+    *prot_out = prot;
+}
+
+/* Completes the PAL-level commit of the window page `page` ahead of
+ * a fill's under-lock copy, for the case where the fill-start
+ * allocation did not find the page already committed. On an EDMM PAL
+ * a plain allocation of a page that an earlier lazy allocation
+ * deferred commits nothing (the PAL skips lazy-marked pages), so the
+ * copy would fault on a page that is not yet accepted; the fault
+ * handler's bookkeeping upcall takes `vma_tree_lock`, which the fill
+ * holds across the copy, and the fault self-deadlocks. Freeing the
+ * page clears the lazy mark and allocating it again commits it (a
+ * fresh allocation is a commit request whose accept completes before
+ * the call returns), so the copy runs on a page whose permissions
+ * are already effective and never faults. The page is unmaterialized,
+ * so freeing it discards no content: its content lives in its entry's
+ * frame or file until the copy installs it. Called with
+ * `vma_tree_lock` dropped. A no-op where the fill-start allocation
+ * already found the page committed (its protect made the permissions
+ * effective). */
+static bool inproc_fill_commit_window_page(uintptr_t page, bool page_was_committed) {
+    if (page_was_committed)
+        return true;
+    if (PalVirtualMemoryFree((void*)page, PAGE_SIZE) < 0)
+        return false;
+    return PalVirtualMemoryAlloc((void*)page, PAGE_SIZE,
+                                 PAL_PROT_READ | PAL_PROT_WRITE) >= 0;
+}
+
+/* Fills the window page `page` (index `idx` of `vma`, currently
+ * unmaterialized) from its entry's content and installs it with the
+ * protection its sharing state requires. Called with `vma_tree_lock`
+ * held and returns with it held (the file-adoption path drops and
+ * retakes it, re-verifying the record). On success the page's final
+ * entry and installed protection are stored in the out parameters.
+ * Shared by the fault hook (a first-touch fill) and by
+ * `inproc_materialize_range` (a fill ahead of a LibOS write that
+ * cannot take a fault). */
+static bool inproc_fill_unmaterialized(struct libos_vma* vma, size_t idx, uintptr_t page,
+                                       int32_t* entry_out, int* prot_out) {
+    struct libos_thread* cur_thread = get_cur_thread();
+    int32_t entry = vma->inproc_pages[idx];
+    /* A file page beyond the VMA's valid end is beyond EOF: leave it to
+     * the stock classification (SIGBUS), not the zero tail of a partial
+     * page. */
+    if (entry == INPROC_ENTRY_FILE && page >= vma->valid_end) {
+        return false;
+    }
+    int ret = PalVirtualMemoryAlloc((void*)page, PAGE_SIZE,
+                                    PAL_PROT_READ | PAL_PROT_WRITE);
+    bool page_was_committed = false;
+    if (ret == PAL_ERROR_STREAMEXIST) {
+        page_was_committed = true;
+        ret = PalVirtualMemoryProtect((void*)page, PAGE_SIZE,
+                                      PAL_PROT_READ | PAL_PROT_WRITE);
+    }
+    if (ret < 0) {
+        return false;
+    }
+    cur_thread->inproc_fill_depth++;
+    if (entry == INPROC_ENTRY_FILE) {
+        /* Stage 2: resolve the file page to its shared cache frame.
+         * Adoption reads the file, and a file read may allocate from
+         * the LibOS heap, whose growth takes `vma_tree_lock`: it must
+         * not run under that lock (the bug 20 class). Drop the lock,
+         * adopt, re-take it and re-verify the record before use. On
+         * adoption failure the stage-1 fill below runs with the lock
+         * dropped the same way. The fill depth is raised across both:
+         * the filesystem reads below pass through the PAL-buffer
+         * preparation, which must not re-enter the fault hook for the
+         * page being filled. */
+        spinlock_unlock(&vma_tree_lock);
+        int32_t aframe = -1;
+        enum inproc_adopt_result ar = inproc_file_adopt_fault(vma, idx, &aframe);
+        /* With the lock still dropped, complete the page's PAL-level
+         * commit, so the copy below (under the retaken lock) runs on a
+         * page whose permissions are already effective and never
+         * faults. */
+        bool committed = inproc_fill_commit_window_page(page, page_was_committed);
+        spinlock_lock(&vma_tree_lock);
+        if (_lookup_vma(page) != vma || !vma->inproc_pages ||
+                idx >= vma->inproc_pages_len) {
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+        if (inproc_mat_get(vma, idx)) {
+            /* A sibling thread filled this same page while our lock
+             * was dropped and completed its fill tail. The page is
+             * materialized and satisfies the fault; touch nothing. */
+            cur_thread->inproc_fill_depth--;
+            inproc_fill_outs_satisfied(vma, idx, entry_out, prot_out);
+            return true;
+        }
+        if (!committed) {
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+        entry = vma->inproc_pages[idx];
+        if (entry == INPROC_ENTRY_FILE) {
+            /* Adoption produced no frame (or its store lost to a
+             * sibling whose own fill has not landed yet): the stage-1
+             * fill reads the file just like the adoption does, and a
+             * file read may allocate from the LibOS heap, whose growth
+             * takes `vma_tree_lock` (the bug 20 class): running it
+             * under the lock self-deadlocks the faulting thread the
+             * first time a read coincides with a heap growth. Drop
+             * the lock for the fill as well, then re-take it and
+             * re-verify the record before use. The read writes into
+             * the window page across the dropped window; if a sibling
+             * completed the page meanwhile, the read's result is
+             * discarded by the materialized re-check below (the
+             * sibling's closing protect turns the read's tail into a
+             * short or failed copy, never into a signal: the copy is
+             * the kernel's). */
+            spinlock_unlock(&vma_tree_lock);
+            int fr = inproc_fill_page(vma, idx, page);
+            spinlock_lock(&vma_tree_lock);
+            if (_lookup_vma(page) != vma || !vma->inproc_pages ||
+                    idx >= vma->inproc_pages_len) {
+                cur_thread->inproc_fill_depth--;
+                return false;
+            }
+            if (inproc_mat_get(vma, idx)) {
+                cur_thread->inproc_fill_depth--;
+                inproc_fill_outs_satisfied(vma, idx, entry_out, prot_out);
+                return true;
+            }
+            if (fr < 0) {
+                cur_thread->inproc_fill_depth--;
+                return false;
+            }
+            entry = vma->inproc_pages[idx];
+        } else if (inproc_copy_from_frame(entry, page) < 0) {
+            /* Adoption resolved the page to a frame (ours or the
+             * winning sibling's): copy its content into the window
+             * here, under the lock, so the copy and this fill's
+             * closing protect are mutually exclusive with every
+             * other fill of the same page. */
+            cur_thread->inproc_fill_depth--;
+            return false;
+        } else if (entry > 0 && inproc_frame_is_file(entry)) {
+            /* The adoption resolved the page to a shared cache frame:
+             * its content is the raw file page, so the segment view
+             * clip applies (see `inproc_fill_page`). */
+            inproc_fill_apply_view(vma, page);
+        }
+    } else {
+        /* A frame or zero entry: the same accept completion as the
+         * file branch, in the same drop-lock shape. Drop the lock,
+         * commit the page, retake the lock and re-verify the record
+         * before the fill writes into the page under it. */
+        spinlock_unlock(&vma_tree_lock);
+        bool committed = inproc_fill_commit_window_page(page, page_was_committed);
+        spinlock_lock(&vma_tree_lock);
+        if (_lookup_vma(page) != vma || !vma->inproc_pages ||
+                idx >= vma->inproc_pages_len) {
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+        if (inproc_mat_get(vma, idx)) {
+            cur_thread->inproc_fill_depth--;
+            inproc_fill_outs_satisfied(vma, idx, entry_out, prot_out);
+            return true;
+        }
+        if (!committed) {
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+        entry = vma->inproc_pages[idx];
+        if (entry == INPROC_ENTRY_FILE) {
+            /* The record changed shape while the lock was dropped;
+             * fail this fill and let the fault retry through the
+             * file path. */
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+        if (inproc_fill_page(vma, idx, page) < 0) {
+            cur_thread->inproc_fill_depth--;
+            return false;
+        }
+    }
+    cur_thread->inproc_fill_depth--;
+    inproc_mat_set(vma, idx, true);
+    /* A page whose backing is shared (a shared frame, a file frame
+     * or the file itself) or the zero page is installed without write
+     * permission: the first write faults back into the hook, which
+     * promotes, breaks or converts it and marks it dirty. That is
+     * what makes still-shared pages identical to their backing by
+     * construction (no switch-time snapshot can ever find a
+     * divergence) and lets switch-out copy only pages actually
+     * written. A sole-owner frame page is installed with the VMA
+     * protection (and marked dirty below, since its writes land
+     * without a fault). LibOS-internal writes take the same fault:
+     * the memfault upcall offers LibOS-context faults of a process
+     * thread to this hook before the stock internal-fault path (the
+     * bug 27 residual fix), so a LibOS write to a protected page
+     * resolves here instead of faulting fatally, which is what the
+     * earlier writable-window shape (bug 22) had to avoid. */
+    int prot = vma->prot;
+    if (entry == 0 || (entry > 0 && (inproc_frame_refcount(entry) >= 2 ||
+                                     inproc_frame_is_file(entry))))
+        prot &= ~PROT_WRITE;
+    /* The fill is clean only if the page is installed without write
+     * permission (the first write then faults back into the hook and
+     * marks it). A sole-owner frame page installed writable takes
+     * writes without a fault, so it is dirty from the start. */
+    inproc_dirty_set(vma, idx, (prot & PROT_WRITE) != 0);
+    (void)PalVirtualMemoryProtect((void*)page, PAGE_SIZE,
+                                  LINUX_PROT_TO_PAL(prot, vma->flags));
+    *entry_out = entry;
+    *prot_out = prot;
+    return true;
+}
+
+/* Materializes every page of [begin, end) that belongs to the current
+ * process's managed VMAs and is not yet materialized, leaving
+ * materialized pages and foreign or unmanaged pages untouched. For
+ * LibOS writes that run where a fault cannot be taken: signal
+ * delivery's frame setup writes the frame onto the app stack from
+ * inside the PAL's fault delivery, where the host signal is masked
+ * in its own handler, so a fault on a sealed page there kills the
+ * instance before the faulting process's own signal is delivered
+ * (the storage-fault cases' second escape). No-op when the mode is
+ * off. */
+void inproc_materialize_range(uintptr_t begin, uintptr_t end) {
+    if (!inproc_is_enabled() || end <= begin)
+        return;
+    struct libos_thread* cur_thread = get_cur_thread();
+    if (!cur_thread || !cur_thread->process)
+        return;
+    uintptr_t page = begin & ~(uintptr_t)(PAGE_SIZE - 1);
+    uintptr_t last = (end - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    for (;;) {
+        bool settle_write = false;
+        spinlock_lock(&vma_tree_lock);
+        struct libos_vma* vma = _lookup_vma(page);
+        if (vma && is_addr_in_vma(page, vma) && vma->owner == cur_thread->process &&
+                inproc_vma_managed(vma) && inproc_pages_ensure(vma) == 0) {
+            size_t idx = (page - vma->begin) / PAGE_SIZE;
+            if (!inproc_mat_get(vma, idx)) {
+                int32_t e;
+                int p;
+                if (inproc_fill_unmaterialized(vma, idx, page, &e, &p)) {
+                    /* A fill installs a shared-backed page without
+                     * write permission (the first write is supposed to
+                     * fault back into the hook and break the sharing).
+                     * The caller of this function writes next and
+                     * cannot take that fault, so settle the page's
+                     * write state now, through the hook's own
+                     * write-fault resolution. */
+                    settle_write = (vma->prot & PROT_WRITE) && !(p & PROT_WRITE);
+                }
+            }
+        }
+        spinlock_unlock(&vma_tree_lock);
+        if (settle_write)
+            (void)inproc_handle_memfault(page, INPROC_FAULT_WRITE);
+        if (page == last)
+            break;
+        page += PAGE_SIZE;
+    }
+}
+
+bool inproc_handle_memfault(uintptr_t addr, uint64_t fault_err) {
+    if (!inproc_is_enabled())
+        return false;
+    struct libos_thread* cur_thread = get_cur_thread();
+    if (!cur_thread || !cur_thread->process) {
+        return false;
+    }
+    uintptr_t page = addr & ~(uintptr_t)(PAGE_SIZE - 1);
+
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma(page);
+    /* `_lookup_vma` is a lower bound: for an address no VMA covers it
+     * returns the next VMA in the tree, so the containment check is
+     * what keeps an uncovered address (a wild pointer below the first
+     * VMA, or in a hole) out of the table arithmetic below. Without
+     * it, the index underflows and the table read lands out of bounds
+     * while `vma_tree_lock` is held; the nested fault's own handler
+     * then blocks on that lock and the instance hangs instead of
+     * delivering the fault. `lookup_vma` guards itself the same way. */
+    if (!vma || !is_addr_in_vma(page, vma) || vma->owner != cur_thread->process ||
+            !inproc_vma_managed(vma)) {
+        spinlock_unlock(&vma_tree_lock);
+        return false;
+    }
+    if (inproc_pages_ensure(vma) < 0) {
+        spinlock_unlock(&vma_tree_lock);
+        return false;
+    }
+    size_t idx = (page - vma->begin) / PAGE_SIZE;
+    int32_t entry = vma->inproc_pages[idx];
+    bool handled = false;
+
+    if (inproc_mat_get(vma, idx)) {
+        /* A read or fetch fault on a materialized page whose VMA permits
+         * that access needs no resolution: the installed page already
+         * satisfies the access. Such a fault is the stale half of a
+         * first-touch race: this thread took the fault while the page was
+         * still unmaterialized, and a sibling thread's fill materialized
+         * it before this thread's hook ran (the hook's lock serialized
+         * the two). Declining it would deliver a spurious SIGSEGV for an
+         * access that is legal and now backed. A genuine read or fetch
+         * fault on a materialized page exists only where the VMA itself
+         * forbids the access, which falls through to the declines below;
+         * write faults are told apart by the hardware error code and
+         * keep the write resolution and declines below. */
+        if (!(fault_err & INPROC_FAULT_WRITE) &&
+                (fault_err & INPROC_FAULT_FETCH ? (vma->prot & PROT_EXEC)
+                                                : (vma->prot & (PROT_READ | PROT_EXEC)))) {
+            handled = true;
+            goto out;
+        }
+        if (entry == INPROC_ENTRY_FILE) {
+            /* A materialized file page is installed without write permission
+             * (see the fill path below), so a fault on it in a writable VMA
+             * is a write fault: convert the page to a private frame whose
+             * content is the window page, exactly like a CoW break. In a
+             * non-writable VMA the fault is genuine. */
+            if (!(vma->prot & PROT_WRITE)) {
+                goto out;
+            }
+            if (inproc_break_page(vma, idx) < 0) {
+                goto out;
+            }
+            inproc_dirty_set(vma, idx, true);
+            (void)PalVirtualMemoryProtect((void*)page, PAGE_SIZE,
+                                          LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+            handled = true;
+            goto out;
+        }
+        uint32_t rc = inproc_frame_refcount(entry);
+        if (!(vma->prot & PROT_WRITE)) {
+            goto out;
+        }
+        if (entry > 0 && rc == 1 && !inproc_frame_is_file(entry)) {
+            /* Sole owner, but the page was installed read-only while shared:
+             * promote it in place. A file frame is never promoted: its
+             * content is the cache's copy of the file page, so even a sole
+             * owner's write breaks to a private frame below. */
+            (void)PalVirtualMemoryProtect((void*)page, PAGE_SIZE,
+                                          LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+            inproc_dirty_set(vma, idx, true);
+            handled = true;
+            goto out;
+        }
+        /* Shared (a real frame with several references, or the zero frame):
+         * break the sharing. If the page is dirty, the frame's pool home
+         * does not hold the window's current content yet (the page was
+         * written before it became shared and never synced since): sync
+         * the home first, while the window still holds the pre-write
+         * content, so the other owners keep the content as of the fork.
+         * The window page already holds the content, and the fresh
+         * frame's content lives there until switch-out. */
+        if (entry > 0 && inproc_dirty_get(vma, idx)) {
+            if (inproc_copy_to_frame(entry, page) < 0) {
+                goto out;
+            }
+            inproc_dirty_set(vma, idx, false);
+        }
+        if (inproc_break_page(vma, idx) < 0) {
+            goto out;
+        }
+        inproc_dirty_set(vma, idx, true);
+        (void)PalVirtualMemoryProtect((void*)page, PAGE_SIZE,
+                                      LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+        handled = true;
+        goto out;
+    }
+
+    /* Unmaterialized: fill the window page from the entry's content. */
+    {
+        int32_t fentry = entry;
+        int fprot = 0;
+        if (!inproc_fill_unmaterialized(vma, idx, page, &fentry, &fprot)) {
+            goto out;
+        }
+        handled = true;
+    }
+out:
+    spinlock_unlock(&vma_tree_lock);
+    return handled;
+}
+
+/* Post-processing for a successful stock mprotect over a private VMA range of the
+ * active process: the stock path applied the new protection to the window pages
+ * directly, which must not make a shared page writable nor expose an
+ * unmaterialized page's stale window content. Materialized shared pages in the
+ * range are broken eagerly when the new protection includes write (the content
+ * and visibility semantics are unchanged, only the break timing differs from
+ * Linux); unmaterialized shared pages are sealed again. */
+/* The protection ceiling the fault-protection-limit upcall may report
+ * for the page containing `addr` (patch 0005): the frame layer's
+ * installed state for a managed page with a frame table, or all bits
+ * set when the frame layer does not manage the page (the upcall then
+ * returns the VMA's logical protection unchanged). An unmaterialized
+ * page is installed PROT_NONE; a materialized page is installed
+ * without write permission until the fault hook promotes it or breaks
+ * its sharing. */
+static pal_prot_flags_t inproc_pal_prot_limit(uintptr_t addr) {
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma(addr);
+    if (!vma || !is_addr_in_vma(addr, vma) || !inproc_vma_managed(vma) ||
+            !vma->inproc_pages) {
+        spinlock_unlock(&vma_tree_lock);
+        return (pal_prot_flags_t)-1;
+    }
+    size_t idx = (addr - vma->begin) / PAGE_SIZE;
+    bool mat = inproc_mat_get(vma, idx);
+    spinlock_unlock(&vma_tree_lock);
+    if (!mat)
+        return 0;
+    return PAL_PROT_READ | PAL_PROT_EXEC;
+}
+
+/* Whether the frame layer manages this record: private records inside the
+ * process window. Records outside the window (the LibOS's own image, internal
+ * mappings) are instance-global, are never sealed, copied or fault-managed,
+ * and stay mapped across switches exactly as in the original mode. */
+static bool inproc_vma_managed(struct libos_vma* vma) {
+    return vma->inproc_kind == INPROC_VMA_PRIVATE && !(vma->flags & VMA_UNMAPPED) &&
+           vma->begin >= (uintptr_t)inproc_window_base() &&
+           vma->end <= (uintptr_t)inproc_window_end();
+}
+
+/* Runs before `bkeep_mprotect` applies a protection change: pages in the range
+ * whose content lives only in the window (their entry still names the file or
+ * the zero frame) are snapshotted into frames, while the current protection
+ * still lets the LibOS read them. Without this, a change to PROT_NONE would
+ * strand populated content behind an unreadable page (bug 21). */
+static void inproc_mprotect_presnapshot(uintptr_t begin, uintptr_t end) {
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma(begin);
+    while (vma && vma->begin < end) {
+        uintptr_t lo = MAX(begin, vma->begin);
+        uintptr_t hi = MIN(end, vma->end);
+        if (inproc_vma_managed(vma) &&
+                vma->owner == get_cur_process() &&
+                (vma->prot & (PROT_READ | PROT_WRITE)) &&
+                inproc_pages_ensure(vma) == 0) {
+            /* The snapshot loop below only preserves pages the table
+             * calls materialized, and a table goes stale whenever the
+             * stock machinery populates a page after the table's last
+             * probe (on this PAL a first touch of a page-cache page is
+             * served by the stock fill upcall, which the fault path
+             * never sees). A page populated that way and then written
+             * (relocation output is the measured case) would keep
+             * naming the file through this protection change, be
+             * sealed by the reseal, and be refilled from the file on
+             * its next fault, silently reverting the writes. Reprobe
+             * first, so the loop snapshots it like any other populated
+             * page. The skip_file form follows the table's creation
+             * state, exactly as at switch-out. */
+            inproc_probe_table(vma, vma->inproc_pages, vma->inproc_pages_len,
+                               /*skip_file=*/vma->inproc_table_unprobed);
+            vma->inproc_table_unprobed = false;
+            size_t first = (lo - vma->begin) / PAGE_SIZE;
+            size_t last = (hi - vma->begin) / PAGE_SIZE;
+            for (size_t i = first; i < last; i++) {
+                int32_t entry = vma->inproc_pages[i];
+                if ((entry == 0 || entry == INPROC_ENTRY_FILE) &&
+                        inproc_mat_get(vma, i)) {
+                    spinlock_lock(&g_frame_lock);
+                    int32_t nf = inproc_frame_new_locked();
+                    if (nf >= 0) {
+                        g_frames[nf].refcount = 1;
+                        g_frames[nf].pool_page = -1;
+                    }
+                    spinlock_unlock(&g_frame_lock);
+                    if (nf < 0)
+                        continue;
+                    if (inproc_copy_to_frame(nf, vma->begin + i * PAGE_SIZE) == 0) {
+                        vma->inproc_pages[i] = nf;
+                        inproc_dirty_set(vma, i, false);
+                    } else {
+                        spinlock_lock(&g_frame_lock);
+                        inproc_frame_drop_locked(nf);
+                        spinlock_unlock(&g_frame_lock);
+                    }
+                }
+            }
+        }
+        vma = _get_next_vma(vma);
+    }
+    spinlock_unlock(&vma_tree_lock);
+}
+
+static void inproc_mprotect_fixup(uintptr_t begin, uintptr_t end, int prot) {
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma(begin);
+    while (vma && vma->begin < end) {
+        uintptr_t lo = MAX(begin, vma->begin);
+        uintptr_t hi = MIN(end, vma->end);
+        if (inproc_vma_managed(vma) &&
+                vma->inproc_pages && inproc_pages_ensure(vma) == 0) {
+            size_t first = (lo - vma->begin) / PAGE_SIZE;
+            size_t last = (hi - vma->begin) / PAGE_SIZE;
+            for (size_t i = first; i < last; i++) {
+                int32_t entry = vma->inproc_pages[i];
+                if (!inproc_mat_get(vma, i)) {
+                    /* Unmaterialized pages are re-sealed by
+                     * inproc_mprotect_reseal, called from the syscall
+                     * wrapper after its own blanket host application (which
+                     * runs after this fixup and would undo a seal made
+                     * here). */
+                    continue;
+                }
+                bool shared = entry == 0 ||
+                              (entry > 0 && (inproc_frame_refcount(entry) >= 2 ||
+                                             inproc_frame_is_file(entry)));
+                if (shared && (prot & PROT_WRITE)) {
+                    (void)inproc_break_page(vma, i);
+                    inproc_dirty_set(vma, i, true);
+                } else if ((prot & PROT_WRITE) &&
+                           (entry == INPROC_ENTRY_FILE ||
+                            (entry > 0 && !inproc_frame_is_file(entry)))) {
+                    /* The stock call just made this page writable in the
+                     * window: later writes land without a fault, so the
+                     * page's backing may go stale; switch-out must sync
+                     * it. (A sole owner's frame, or a file page not yet
+                     * converted; a shared page was broken above instead.) */
+                    inproc_dirty_set(vma, i, true);
+                }
+            }
+        }
+        vma = _get_next_vma(vma);
+    }
+    spinlock_unlock(&vma_tree_lock);
+}
+
+/* Re-seal every unmaterialized inproc-managed page in [begin, end). The
+ * mprotect syscall wrapper applies the new protection to the whole range
+ * at the host level after bkeep_mprotect (and this file's fixup) has run;
+ * for an unmaterialized page that application exposes the sealed
+ * reservation's zero content to reads without a fault, so the frame layer
+ * would never fill the page. Sealing again after the wrapper's application
+ * restores the invariant that an unmaterialized page faults on first touch
+ * and is materialized by inproc_handle_memfault. Called only from
+ * libos_syscall_mprotect, only when the inproc mode is enabled. */
+void inproc_mprotect_reseal(uintptr_t begin, uintptr_t end) {
+    spinlock_lock(&vma_tree_lock);
+    struct libos_vma* vma = _lookup_vma(begin);
+    while (vma && vma->begin < end) {
+        uintptr_t lo = MAX(begin, vma->begin);
+        uintptr_t hi = MIN(end, vma->end);
+        if (inproc_vma_managed(vma) &&
+                vma->inproc_pages && inproc_pages_ensure(vma) == 0) {
+            size_t first = (lo - vma->begin) / PAGE_SIZE;
+            size_t last = (hi - vma->begin) / PAGE_SIZE;
+            for (size_t i = first; i < last; i++) {
+                if (!inproc_mat_get(vma, i)) {
+                    uintptr_t page = vma->begin + i * PAGE_SIZE;
+                    (void)PalVirtualMemoryProtect((void*)page, PAGE_SIZE, 0);
+                }
+            }
+        }
+        vma = _get_next_vma(vma);
+    }
+    spinlock_unlock(&vma_tree_lock);
+}
+
+int vma_inproc_switch_out(struct libos_process* proc) {
+    int ret = 0;
+    spinlock_lock(&vma_tree_lock);
+
+    struct libos_vma* vma = _get_first_vma();
+    while (vma) {
+        struct libos_vma* next = _get_next_vma(vma);
+        if (vma->owner == proc && inproc_vma_managed(vma)) {
+            ret = inproc_pages_ensure(vma);
+            if (ret < 0)
+                goto out;
+            size_t npages = vma->inproc_pages_len;
+            if (vma->inproc_table_unprobed && vma->prot) {
+                /* The presence probe is the layer's only ground truth
+                 * about which pages the PAL actually holds, and a table
+                 * goes stale whenever the stock machinery populates a
+                 * page after the table's last probe (on this PAL a
+                 * first touch of a page-cache page is served by the
+                 * stock fill upcall, which the fault path never sees;
+                 * the exec'd process's user stack, whose table was
+                 * created at PROT_NONE before the protection landed, is
+                 * the same staleness in its extreme form). The sync loop
+                 * below preserves only materialized pages and the range
+                 * is released right after, so a present page the table
+                 * still calls unmaterialized would be freed with its
+                 * content unsaved (relocation output is the measured
+                 * case) and the resumed process would refill it from
+                 * its backing. Reprobe before the sync loop decides
+                 * what to preserve. A table created at PROT_NONE keeps
+                 * the skip_file form (its file pages were never
+                 * populated, see inproc_probe_table); a record still at
+                 * PROT_NONE is skipped entirely, its pages are a guard,
+                 * not content (bug 21). */
+                inproc_probe_table(vma, vma->inproc_pages, npages, /*skip_file=*/true);
+                vma->inproc_table_unprobed = false;
+            }
+            /* Copy only what this run actually changed. A page the fault
+             * path filled and nobody wrote is identical to its backing
+             * (frame, file or zero page) by construction, and a still-
+             * shared page can never have diverged: it was never writable
+             * in the window since the sharing began (the clone demotes,
+             * the fault path installs read-only, and any write faults
+             * into the break first). What remains is exactly the dirty
+             * set plus frames whose content still lives in this window
+             * (no pool home): those are copied into the pool here, once,
+             * and are clean for every later switch. */
+            for (size_t i = 0; i < npages; i++) {
+                if (!inproc_mat_get(vma, i))
+                    continue;
+                int32_t entry = vma->inproc_pages[i];
+                uintptr_t w = vma->begin + i * PAGE_SIZE;
+                if (entry == INPROC_ENTRY_FILE) {
+                    /* A file page of a non-writable VMA is identical
+                     * to the file's content, with one exception: the
+                     * VMA's last page. For an ELF segment mapping the
+                     * stock loader zeroes the part of that page beyond
+                     * the segment's file size, so the window page is
+                     * the owner's adjusted view, not the file's
+                     * content, and must never become the shared cache
+                     * frame. Every other page resolves to the shared
+                     * cache frame now (pages populated by the stock
+                     * machinery may never take a fault-path touch, so
+                     * without this they never resolve); the last page
+                     * is preserved as a private snapshot below, and
+                     * the cache frame for that file page is created
+                     * from the file itself by the fault path. */
+                    bool last_page = i == npages - 1;
+                    if (!last_page && !(vma->prot & PROT_WRITE) && vma->file &&
+                            vma->file->dentry &&
+                            inproc_file_adopt_window(vma, i, w)) {
+                        inproc_dirty_set(vma, i, false);
+                        continue;
+                    }
+                    /* A dirty file page of a writable VMA (populated by the
+                     * stock machinery, whose writes the fault path never
+                     * saw), or the last page of any file VMA (the loader-
+                     * adjusted view above): snapshot its window content
+                     * into a private frame. A clean one keeps naming the
+                     * file and resolves through the stage-2 cache at first
+                     * touch. */
+                    if (!inproc_dirty_get(vma, i) ||
+                            (!(vma->prot & PROT_WRITE) && !last_page))
+                        continue;
+                    spinlock_lock(&g_frame_lock);
+                    int32_t nf = inproc_frame_new_locked();
+                    if (nf >= 0) {
+                        g_frames[nf].refcount = 1;
+                        g_frames[nf].pool_page = -1;
+                    }
+                    spinlock_unlock(&g_frame_lock);
+                    if (nf < 0) {
+                        ret = -ENOMEM;
+                        goto out;
+                    }
+                    ret = inproc_copy_to_frame(nf, w);
+                    if (ret < 0)
+                        goto out;
+                    vma->inproc_pages[i] = nf;
+                    inproc_dirty_set(vma, i, false);
+                } else if (entry == 0) {
+                    /* A dirty zero-frame page (stock-populated while solo):
+                     * its window content is real and must be preserved in a
+                     * private frame. A clean one is still all zeros. */
+                    if (!inproc_dirty_get(vma, i))
+                        continue;
+                    spinlock_lock(&g_frame_lock);
+                    int32_t nf = inproc_frame_new_locked();
+                    if (nf >= 0) {
+                        g_frames[nf].refcount = 1;
+                        g_frames[nf].pool_page = -1;
+                    }
+                    spinlock_unlock(&g_frame_lock);
+                    if (nf < 0) {
+                        ret = -ENOMEM;
+                        goto out;
+                    }
+                    ret = inproc_copy_to_frame(nf, w);
+                    if (ret < 0)
+                        goto out;
+                    vma->inproc_pages[i] = nf;
+                    inproc_dirty_set(vma, i, false);
+                } else if (inproc_frame_is_file(entry)) {
+                    /* File frame: the window page was never writable, so
+                     * its content is the frame's content; nothing to copy. */
+                } else {
+                    spinlock_lock(&g_frame_lock);
+                    bool sync = g_frames[entry].pool_page < 0 ||
+                                inproc_dirty_get(vma, i);
+                    spinlock_unlock(&g_frame_lock);
+                    if (!sync)
+                        continue;
+                    ret = inproc_copy_to_frame(entry, w);
+                    if (ret < 0)
+                        goto out;
+                    inproc_dirty_set(vma, i, false);
+                }
+            }
+            /* Release the PAL mapping of the whole range. A parked process
+             * must hold no window mappings at all: the VMA gap search only
+             * sees the active process's records (parked records are detached
+             * below), so a range left mapped here is invisible to the search
+             * yet still allocated in the PAL, and a later allocation of the
+             * active process (the exec stack is the measured case, bug 28)
+             * that lands on it fails in PalVirtualMemoryAlloc. The PAL
+             * allocation state is per range, not per page: a range is
+             * allocated whole at creation (the exec stack reserves its full
+             * size before touching a page), so freeing only the materialized
+             * runs is not enough. Content is already in the frames (the loop
+             * above), and switch-in re-allocates the range before restoring
+             * pages. If the whole-range free fails (a range the PAL never
+             * backed whole, the bug 25 shape), fall back to sealing the
+             * materialized runs, the pre-bug-28 behavior for that record. */
+            if (PalVirtualMemoryFree((void*)vma->begin, vma->end - vma->begin) < 0) {
+                size_t i = 0;
+                while (i < npages) {
+                    if (!inproc_mat_get(vma, i)) {
+                        i++;
+                        continue;
+                    }
+                    size_t j = i + 1;
+                    while (j < npages && inproc_mat_get(vma, j))
+                        j++;
+                    (void)PalVirtualMemoryProtect((void*)(vma->begin + i * PAGE_SIZE),
+                                                  (j - i) * PAGE_SIZE, 0);
+                    i = j;
+                }
+            }
+            memset(inproc_mat_bits(vma), 0, (npages + 7) / 8);
+        }
+        vma = next;
+    }
+
+    /* Detach all of the process's records onto its own list. */
+    struct libos_vma* detached = NULL;
+    vma = _get_first_vma();
+    while (vma) {
+        struct libos_vma* next = _get_next_vma(vma);
+        if (vma->owner == proc) {
+            avl_tree_delete(&vma_tree, &vma->tree_node);
+            vma->next_free = detached;
+            detached = vma;
+        }
+        vma = next;
+    }
+    proc->inproc_detached_vmas = detached;
+    proc->storage_valid = true;
+out:
+    spinlock_unlock(&vma_tree_lock);
+    return ret;
+}
+
+int vma_inproc_switch_in(struct libos_process* proc) {
+    int ret = 0;
+    spinlock_lock(&vma_tree_lock);
+
+    struct libos_vma* vma = (struct libos_vma*)proc->inproc_detached_vmas;
+    proc->inproc_detached_vmas = NULL;
+    while (vma) {
+        struct libos_vma* next = vma->next_free;
+        avl_tree_insert(&vma_tree, &vma->tree_node);
+        vma = next;
+    }
+
+    vma = _get_first_vma();
+    while (vma) {
+        struct libos_vma* next = _get_next_vma(vma);
+        if (vma->owner == proc && !(vma->flags & VMA_UNMAPPED)) {
+            if (vma->inproc_kind == INPROC_VMA_SHARED) {
+                (void)PalVirtualMemoryProtect((void*)vma->begin, vma->end - vma->begin,
+                                              LINUX_PROT_TO_PAL(vma->prot, vma->flags));
+            } else if (inproc_vma_managed(vma)) {
+                ret = inproc_pages_ensure(vma);
+                if (ret < 0)
+                    goto out;
+                /* Re-establish the range's PAL mapping, sealed: switch-out
+                 * released the materialized runs (bug 28), so the range is
+                 * unmapped while the process is parked. A range that is
+                 * still mapped (a process that was never switched out, or a
+                 * partial overlap) is sealed instead. */
+                int aret0 = PalVirtualMemoryAlloc((void*)vma->begin,
+                                                  vma->end - vma->begin, 0);
+                if (aret0 == PAL_ERROR_STREAMEXIST) {
+                    (void)PalVirtualMemoryProtect((void*)vma->begin,
+                                                  vma->end - vma->begin, 0);
+                } else if (aret0 < 0) {
+                    ret = pal_to_unix_errno(aret0);
+                    goto out;
+                }
+                /* Nothing is materialized here. Every page of the record
+                 * faults in on first touch through `inproc_handle_memfault`
+                 * (content from its frame, the stage-2 file cache, or the
+                 * zero page), which is also what LibOS-context accesses
+                 * take: the memfault upcall offers those faults to the
+                 * frame layer before the stock internal-fault path (the
+                 * bug 27 residual fix), so a syscall buffer in a file page
+                 * or a never-touched page materializes on use exactly like
+                 * a user access. Switch-in cost is therefore proportional
+                 * to the record count, and a run pays one fault per page
+                 * it actually touches. */
+            }
+        }
+        vma = next;
+    }
+out:
+    spinlock_unlock(&vma_tree_lock);
+    return ret;
+}
+
+int vma_inproc_clone_private_vmas(struct libos_process* parent, struct libos_process* child) {
+    int ret = 0;
+
+    /* Pre-allocate the child's records outside the tree lock (alloc_vma may need it). */
+    size_t count = 0;
+    spinlock_lock(&vma_tree_lock);
+    for (struct libos_vma* vma = _get_first_vma(); vma; vma = _get_next_vma(vma)) {
+        if (vma->owner == parent)
+            count++;
+    }
+    spinlock_unlock(&vma_tree_lock);
+
+    struct libos_vma* spare = NULL;
+    for (size_t i = 0; i < count; i++) {
+        struct libos_vma* nv = alloc_vma();
+        if (!nv) {
+            free_vmas_freelist(spare);
+            return -ENOMEM;
+        }
+        nv->next_free = spare;
+        spare = nv;
+    }
+
+    struct libos_vma* child_list = NULL;
+    spinlock_lock(&vma_tree_lock);
+    for (struct libos_vma* vma = _get_first_vma(); vma; vma = _get_next_vma(vma)) {
+        if (vma->owner != parent)
+            continue;
+        if (!spare) {
+            /* The parent's VMA set grew concurrently with the fork; fail the clone. */
+            ret = -ENOMEM;
+            goto out;
+        }
+        struct libos_vma* nv = spare;
+        spare = spare->next_free;
+        copy_vma(vma, nv);
+        nv->owner = child;
+        if (nv->inproc_kind == INPROC_VMA_SHARED) {
+            /* The child inherits a reference to the shared allocation. */
+            if (inproc_shared_addref((void*)nv->begin) < 0) {
+                ret = -ENOENT;
+                goto out;
+            }
+        }
+        if (inproc_vma_managed(vma)) {
+            ret = inproc_pages_ensure(vma);
+            if (ret < 0)
+                goto out;
+            size_t npages = vma->inproc_pages_len;
+            /* No page content is copied at fork, in either direction. The
+             * child shares the parent's frames by reference (below); a
+             * frame whose pool home is stale or absent is synced later by
+             * whoever holds the window content, at switch-out or at the
+             * break (the dirty bit tracks exactly those pages). What the
+             * clone must do is take write access away from the parent's
+             * materialized pages that become shared (the demotion pass
+             * after the table copy): from this fork on, a write to a
+             * shared page faults into the break, so a shared page's window
+             * content is always its frame's content. The earlier shape
+             * kept the active process's pages writable and resolved
+             * divergence by copying at switch-out and at clone (bug 22),
+             * because a LibOS-internal write could not survive a fault
+             * then; since the bug 27 residual fix, LibOS-context faults of
+             * a process thread are offered to the frame layer first, so
+             * the write-protecting shape is survivable and the copies are
+             * gone. */
+            size_t bytes = npages * sizeof(int32_t) + 2 * ((npages + 7) / 8);
+            int32_t* table = inproc_arena_alloc(bytes);
+            if (!table) {
+                ret = -ENOMEM;
+                goto out;
+            }
+            memcpy(table, vma->inproc_pages, bytes);
+            memset(table + npages, 0, (npages + 7) / 8);
+            memset((uint8_t*)(table + npages) + (npages + 7) / 8, 0xFF,
+                   (npages + 7) / 8);
+            nv->inproc_pages = table;
+            nv->inproc_anchor = nv->begin;
+            nv->inproc_pages_len = npages;
+
+            spinlock_lock(&g_frame_lock);
+            for (size_t i = 0; i < npages; i++) {
+                if (table[i] > 0)
+                    g_frames[table[i]].refcount++;
+            }
+            spinlock_unlock(&g_frame_lock);
+
+            /* A materialized page whose entry still names the file or the
+             * zero frame holds this process's current (possibly diverged)
+             * content in the window: give it a frame both sides now share,
+             * replacing the entry on both sides, but do not copy: the new
+             * frame's content lives in the parent's window page (no pool
+             * home yet), the parent's page is marked dirty, and the
+             * parent's switch-out (or a break, or this table's drop) pools
+             * it before any other process can touch it. Read-only file
+             * pages are the stage-2 exception: their window content always
+             * equals the file content, so both entries keep naming the
+             * file and each side resolves the page through the shared
+             * cache frame at first touch. */
+            for (size_t i = 0; i < npages; i++) {
+                if (table[i] == INPROC_ENTRY_FILE && vma->prot &&
+                        !(vma->prot & PROT_WRITE) && inproc_mat_get(vma, i)) {
+                    continue;
+                }
+                if ((table[i] == INPROC_ENTRY_FILE || table[i] == 0) && vma->prot &&
+                        inproc_mat_get(vma, i)) {
+                    spinlock_lock(&g_frame_lock);
+                    int32_t nf = inproc_frame_new_locked();
+                    if (nf >= 0) {
+                        g_frames[nf].refcount = 2;
+                        g_frames[nf].pool_page = -1;
+                    }
+                    spinlock_unlock(&g_frame_lock);
+                    if (nf < 0) {
+                        ret = -ENOMEM;
+                        goto out;
+                    }
+                    vma->inproc_pages[i] = nf;
+                    table[i] = nf;
+                    inproc_dirty_set(vma, i, true);
+                }
+            }
+
+            /* Demotion: every materialized page of the parent that names
+             * a now-shared non-file frame loses write permission in the
+             * parent's window (batched per run of consecutive pages), so
+             * a later write faults into the break instead of diverging
+             * silently. File frames are never writable already. */
+            if (vma->prot & PROT_WRITE) {
+                size_t i = 0;
+                while (i < npages) {
+                    int32_t e = vma->inproc_pages[i];
+                    bool demote = inproc_mat_get(vma, i) && e > 0 &&
+                                  !inproc_frame_is_file(e) &&
+                                  inproc_frame_refcount(e) >= 2;
+                    if (!demote) {
+                        i++;
+                        continue;
+                    }
+                    size_t j = i + 1;
+                    while (j < npages) {
+                        int32_t ej = vma->inproc_pages[j];
+                        if (!inproc_mat_get(vma, j) || ej <= 0 ||
+                                inproc_frame_is_file(ej) ||
+                                inproc_frame_refcount(ej) < 2)
+                            break;
+                        j++;
+                    }
+                    (void)PalVirtualMemoryProtect(
+                        (void*)(vma->begin + i * PAGE_SIZE), (j - i) * PAGE_SIZE,
+                        LINUX_PROT_TO_PAL(vma->prot & ~PROT_WRITE, vma->flags));
+                    i = j;
+                }
+            }
+
+        }
+        nv->next_free = child_list;
+        child_list = nv;
+    }
+    child->inproc_detached_vmas = child_list;
+    child->storage_valid = true;
+    child_list = NULL;
+out:
+    spinlock_unlock(&vma_tree_lock);
+    if (child_list) {
+        /* Partially built list: the records hold file references and frame
+         * references; `free_vma` drops both. */
+        free_vmas_freelist(child_list);
+    }
+    if (spare)
+        free_vmas_freelist(spare);
+    return ret;
+}
+
+void vma_inproc_discard(struct libos_process* proc) {
+    struct libos_vma* vma = (struct libos_vma*)proc->inproc_detached_vmas;
+    proc->inproc_detached_vmas = NULL;
+    if (vma)
+        free_vmas_freelist(vma);
+}
+
+void vma_inproc_remove_all(struct libos_process* proc) {
+    /* One record at a time, dropping the tree lock around the PAL free and the record
+     * free (both may block or allocate). The exiting process is active and its threads
+     * are all terminated except the caller, so its VMA set cannot change meanwhile.
+     * Frame references are dropped by `free_vma`; a frame is freed only with its
+     * last reference, so surviving processes' frames are undisturbed. */
+    while (true) {
+        spinlock_lock(&vma_tree_lock);
+        struct libos_vma* vma = _get_first_vma();
+        while (vma && vma->owner != proc)
+            vma = _get_next_vma(vma);
+        if (!vma) {
+            spinlock_unlock(&vma_tree_lock);
+            break;
+        }
+        avl_tree_delete(&vma_tree, &vma->tree_node);
+        total_memory_size_sub(vma->end - vma->begin);
+        spinlock_unlock(&vma_tree_lock);
+
+        uintptr_t begin = vma->begin;
+        uintptr_t end = vma->end;
+        bool is_shared = vma->inproc_kind == INPROC_VMA_SHARED;
+        bool unmapped = !!(vma->flags & VMA_UNMAPPED);
+        /* Drop the record before freeing the window range: dropping the
+         * frame references pools any frame whose only copy lives in this
+         * record's window pages (`inproc_pages_drop`), which requires the
+         * pages to still be allocated. (The munmap and exec teardown
+         * paths free the records inside `bkeep_munmap`, likewise ahead of
+         * their PAL frees.) */
+        free_vma(vma);
+        if (is_shared) {
+            /* Shared-zone pages are freed only with the last registry reference. */
+            if (inproc_shared_release((void*)begin))
+                PalVirtualMemoryFree((void*)begin, end - begin);
+        } else if (!unmapped) {
+            PalVirtualMemoryFree((void*)begin, end - begin);
+        }
+    }
+}
+

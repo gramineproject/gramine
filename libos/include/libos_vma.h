@@ -167,6 +167,29 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
 
 void debug_print_all_vmas(void);
 
+/* In-enclave multi-process support (patch 0005). `struct libos_process` is defined in
+ * `libos_process.h`. */
+struct libos_process;
+
+/* Marks the VMA starting at `begin_addr` as an explicitly shared in-enclave mapping. */
+int bkeep_vma_set_inproc_shared(void* begin_addr);
+
+/* Copies the process's private pages from the execution window into its storage slot,
+ * seals the window pages and detaches its VMA records from the global tree. */
+int vma_inproc_switch_out(struct libos_process* proc);
+/* Attaches the process's VMA records to the global tree, copies its pages back into the
+ * window and applies its recorded protections (including its shared-mapping views). */
+int vma_inproc_switch_in(struct libos_process* proc);
+/* Creates the child's detached VMA records as copies of the parent's and copies the
+ * parent's current window pages into the child's storage slot. */
+int vma_inproc_clone_private_vmas(struct libos_process* parent, struct libos_process* child);
+/* Frees the process's detached VMA records (used when a never-activated process dies). */
+void vma_inproc_discard(struct libos_process* proc);
+/* Removes all of the (active) process's VMA records from the global tree and frees
+ * their window pages; shared-zone pages are freed only when their last registry
+ * reference drops. Used on process exit. */
+void vma_inproc_remove_all(struct libos_process* proc);
+
 /* Returns the peak amount of memory usage */
 size_t get_peak_memory_usage(void);
 

@@ -579,6 +579,22 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
             bool needs_fill = !!(prot_flags & PAL_PROT_FILL_ON_FAULT);
             prot_flags &= ~(PAL_PROT_LAZYALLOC | PAL_PROT_FILL_ON_FAULT);
 
+            if (g_mem_bkeep_fault_prot_limit_upcall &&
+                    sgx_edmm_range_has_committed_pages(ALLOC_ALIGN_DOWN_PTR(addr),
+                                                       /*page_count=*/1)) {
+                /* The page is committed, but the LibOS manages its hardware
+                 * protection itself and may hold it below the VMA's logical
+                 * protection (patch 0005's in-enclave frame layer): the
+                 * access check below must use the LibOS's effective
+                 * protection for the page, so the fault propagates to the
+                 * LibOS handler instead of being retried here against a
+                 * protection the hardware does not currently grant. Lazily
+                 * allocated and never-committed pages are not consulted:
+                 * their faults belong to the commit and fill machinery
+                 * below and keep the VMA protection. */
+                prot_flags = g_mem_bkeep_fault_prot_limit_upcall(addr, prot_flags);
+            }
+
             if (((ctx.err & ERRCD_W) && !(prot_flags & PAL_PROT_WRITE)) ||
                 ((ctx.err & ERRCD_I) && !(prot_flags & PAL_PROT_EXEC)) ||
                 /* This checks insufficient read access, e.g., reading a `PROT_NONE` page or the

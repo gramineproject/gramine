@@ -17,6 +17,7 @@
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_trusted_pages.h"
@@ -678,6 +679,7 @@ static ssize_t chroot_read(struct libos_handle* hdl, void* buf, size_t count, fi
             return ret;
         count = MIN(end, (uint64_t)hdl->inode->size) - offset;
     } else {
+        inproc_prepare_pal_buffer(buf, count, /*writable=*/true);
         ret = PalStreamRead(hdl->pal_handle, offset, &count, buf);
         if (ret < 0)
             return pal_to_unix_errno(ret);
@@ -704,6 +706,7 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
         actual_pos = hdl->inode->size;
     unlock(&hdl->inode->lock);
 
+    inproc_prepare_pal_buffer(buf, count, /*writable=*/false);
     int ret = PalStreamWrite(hdl->pal_handle, actual_pos, &count, (void*)buf);
     if (ret < 0) {
         return pal_to_unix_errno(ret);

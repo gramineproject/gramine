@@ -69,6 +69,20 @@ noreturn void libos_emulate_syscall(PAL_CONTEXT* context) {
 out:
     pal_context_set_retval(context, ret);
 
+    /* Patch 0005, forced arbitration: a preemption latched while this
+     * thread was inside the LibOS is consumed at this exit boundary, never
+     * mid-syscall under LibOS locks (the thread parks here and resumes
+     * this very return path when its process is reactivated). No-op when
+     * no preemption is pending or the feature is disabled. */
+    inproc_preempt_consume();
+
+    /* Patch 0005: if this thread's process was switched out while the syscall ran
+     * (e.g. it blocked and another process was activated), wait until the process is
+     * active again before delivering signals or returning to user code: both write
+     * to the user stack, which currently holds another process's image. No-op when
+     * the feature is disabled. */
+    inproc_gate_wait();
+
     /* Some syscalls e.g. `sigreturn` could have changed context and in reality we might be not
      * returning from a syscall. */
     if (!handle_signal(context) && LIBOS_TCB_GET(context.syscall_nr) >= 0) {

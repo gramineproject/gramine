@@ -16,6 +16,10 @@ bool PalLazyPageFillSupported(void) {
     return _PalLazyPageFillSupported();
 }
 
+bool PalPageProtectSupported(void) {
+    return _PalPageProtectSupported();
+}
+
 int PalRandomBitsRead(void* buffer, size_t size) {
     return _PalRandomBitsRead(buffer, size);
 }

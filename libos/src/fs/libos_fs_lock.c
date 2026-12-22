@@ -5,6 +5,7 @@
 
 #include "libos_fs.h"
 #include "libos_fs_lock.h"
+#include "libos_inproc.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
 #include "linux_abi/fs.h"
@@ -606,7 +607,19 @@ int file_lock_set(struct libos_dentry* dent, struct libos_file_lock* file_lock, 
         req->notify.result = &result;
 
         unlock(&g_fs_lock_lock);
+        /* A blocking lock wait is a scheduler yield point (patch 0005, design
+         * section 5.6: file-lock arbitration is a registration-class surface
+         * served locally): account the wait so the lock holder's process gets
+         * scheduled to release, and re-check the gate before touching the
+         * result. Without the accounting this thread would park in the event
+         * wait counted runnable and the holder could never run. */
+        if (inproc_is_enabled())
+            inproc_thread_blocked();
         ret = event_wait_with_retry(event);
+        if (inproc_is_enabled()) {
+            inproc_thread_unblocked();
+            inproc_gate_wait();
+        }
         lock(&g_fs_lock_lock);
         if (ret < 0)
             goto out;

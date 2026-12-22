@@ -24,6 +24,7 @@
 #include "libos_checkpoint.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_pollable_event.h"
 #include "libos_refcount.h"
@@ -611,9 +612,21 @@ static int do_epoll_wait(int epfd, struct epoll_event* events, int maxevents, in
         unlock(&epoll->lock);
 
         if (!have_pending_signals()) {
+            /* Patch 0005: a blocking epoll wait participates in the
+             * in-enclave scheduler accounting, like the other blocking
+             * waits (the epoll lock is dropped here, and the gate is
+             * re-checked before the wait results are consumed). A zero
+             * timeout never blocks and is not accounted. */
+            bool inproc_account = inproc_is_enabled() && timeout_ms != 0;
+            if (inproc_account)
+                inproc_thread_blocked();
             ret = PalStreamsWaitEvents(items_count + 1, pal_handles, pal_events, pal_ret_events,
                                        timeout_ms == -1 ? NULL : &timeout_us);
             ret = pal_to_unix_errno(ret);
+            if (inproc_account) {
+                inproc_thread_unblocked();
+                inproc_gate_wait();
+            }
         } else {
             ret = -EINTR;
         }

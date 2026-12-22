@@ -6,6 +6,7 @@
  */
 
 #include "libos_internal.h"
+#include "libos_process.h"
 #include "libos_table.h"
 #include "libos_tcb.h"
 #include "linux_abi/errors.h"
@@ -31,9 +32,10 @@ long libos_syscall_arch_prctl(int code, unsigned long addr) {
     int ret;
 
     switch (code) {
-        case ARCH_SET_FS:
+        case ARCH_SET_FS: {
             set_tls(addr);
             return 0;
+        }
 
         case ARCH_GET_FS:
             if (!is_user_memory_writable((unsigned long*)addr, sizeof(unsigned long))) {

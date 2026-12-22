@@ -26,6 +26,16 @@ int _PalVirtualMemoryAlloc(void* addr, uint64_t size, pal_prot_flags_t prot) {
     assert(sgx_is_completely_within_enclave(addr, size));
 
     if (g_pal_linuxsgx_state.edmm_enabled) {
+        /* The direct PAL answers PAL_ERROR_STREAMEXIST for an allocation
+         * over an already-mapped range (mmap with MAP_FIXED_NOREPLACE);
+         * mirror that contract here (patch 0005): re-adding an already
+         * committed page would fail its EACCEPT and kill the enclave.
+         * Callers that re-allocate a live range (the in-enclave frame
+         * layer is one) fall back to a protection change on this answer,
+         * exactly as on the direct PAL. */
+        if (sgx_edmm_range_has_committed_pages((uintptr_t)addr, size / PAGE_SIZE))
+            return PAL_ERROR_STREAMEXIST;
+
         int ret = maybe_commit_pages((uintptr_t)addr, size / PAGE_SIZE, prot);
         if (ret < 0)
             return ret;

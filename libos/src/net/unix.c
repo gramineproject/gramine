@@ -17,6 +17,7 @@
 #include "crypto.h"
 #include "hex.h"
 #include "libos_fs.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_socket.h"
 #include "linux_socket.h"
@@ -185,6 +186,17 @@ static int accept(struct libos_handle* handle, bool is_nonblocking,
     PAL_HANDLE pal_handle = __atomic_load_n(&handle->info.sock.pal_handle, __ATOMIC_ACQUIRE);
     /* Since this socket is listening, it must have a PAL handle. */
     assert(pal_handle);
+    if (inproc_is_enabled() && !is_nonblocking && !(handle->flags & O_NONBLOCK)) {
+        /* A blocking accept is a scheduler yield point (patch 0005, design
+         * section 5.6), same as for reads and writes: first wait for a pending
+         * connection through the accounted wait (the listening handle reports
+         * PAL_WAIT_READ for one, the same readiness the accept driver polls),
+         * so the peer process gets scheduled to connect. The PAL wait below
+         * then completes without blocking. */
+        int wret = inproc_wait_stream(pal_handle, PAL_WAIT_READ, /*key=*/NULL);
+        if (wret < 0)
+            return wret;
+    }
     PAL_HANDLE client_pal_handle;
     int ret = PalStreamWaitForClient(pal_handle, &client_pal_handle, options);
     if (ret < 0) {
@@ -342,6 +354,14 @@ static int maybe_force_nonblocking_wrapper(bool force_nonblocking, struct libos_
      *             whether operation 2 ends up being blocking or not.
      */
     int ret;
+    if (inproc_is_enabled() && !force_nonblocking && !(handle->flags & O_NONBLOCK)) {
+        /* A blocking unix-socket operation is a scheduler yield point (patch
+         * 0005, design section 5.6), same as for pipes. */
+        int wret = inproc_wait_stream(pal_handle,
+                                      is_pal_stream_read ? PAL_WAIT_READ : PAL_WAIT_WRITE, /*key=*/NULL);
+        if (wret < 0)
+            return wret;
+    }
     if (force_nonblocking) {
         /* We already have `pal_handle` set, so there is no need for taking `sock->lock`. */
         lock(&handle->lock);
@@ -367,8 +387,10 @@ static int maybe_force_nonblocking_wrapper(bool force_nonblocking, struct libos_
 
 again:
     if (is_pal_stream_read) {
+        inproc_prepare_pal_buffer(buf, *size, /*writable=*/true);
         ret = PalStreamRead(pal_handle, /*offset=*/0, size, buf);
     } else {
+        inproc_prepare_pal_buffer(buf, *size, /*writable=*/false);
         ret = PalStreamWrite(pal_handle, /*offset=*/0, size, buf);
     }
     if (ret < 0) {
@@ -411,6 +433,34 @@ again:
     return ret;
 }
 
+/* The SCM_RIGHTS connection key (patch 0005), written into `key` (which is
+ * `sizeof(struct sockaddr_storage)` bytes): a tag byte plus the key bytes.
+ * For a socketpair, both endpoints carry the pair's random token. Otherwise
+ * the key is the address both endpoints of a connection store for it: a
+ * connected client stores the peer's bound address as its remote address; an
+ * accepted socket stores the listener's bound address as its local address
+ * and only the family as its remote address. So: the remote address when it
+ * names one, else the local address. Returns 0 when neither applies. */
+static size_t unix_scm_key(struct libos_handle* handle, char* key) {
+    struct libos_sock_handle* sock = &handle->info.sock;
+    if (sock->inproc_scm_token != 0) {
+        key[0] = 'P';
+        memcpy(key + 1, &sock->inproc_scm_token, sizeof(sock->inproc_scm_token));
+        return 1 + sizeof(sock->inproc_scm_token);
+    }
+    if (sock->remote_addrlen > sizeof(sock->remote_addr.ss_family)) {
+        key[0] = 'A';
+        memcpy(key + 1, &sock->remote_addr, sock->remote_addrlen);
+        return 1 + sock->remote_addrlen;
+    }
+    if (sock->local_addrlen > sizeof(sock->local_addr.ss_family)) {
+        key[0] = 'A';
+        memcpy(key + 1, &sock->local_addr, sock->local_addrlen);
+        return 1 + sock->local_addrlen;
+    }
+    return 0;
+}
+
 static int send(struct libos_handle* handle, struct iovec* iov, size_t iov_len, void* msg_control,
                 size_t msg_controllen, size_t* out_size, void* addr, size_t addrlen,
                 bool force_nonblocking) {
@@ -422,11 +472,18 @@ static int send(struct libos_handle* handle, struct iovec* iov, size_t iov_len, 
         BUG();
     }
 
+    /* Handles collected from SCM_RIGHTS cmsgs (in-enclave mode only); their
+     * references are handed to the transfer queue below. */
+    struct libos_handle* scm_handles[INPROC_SCM_MAX_FDS];
+    size_t scm_count = 0;
+
     struct cmsghdr* cmsg = (struct cmsghdr*)msg_control;
     size_t rest_msg_controllen = msg_controllen;
     while (cmsg && rest_msg_controllen >= sizeof(struct cmsghdr)) {
         if (cmsg->cmsg_len < sizeof(struct cmsghdr) ||
                 CMSG_ALIGN(cmsg->cmsg_len) > rest_msg_controllen) {
+            for (size_t i = 0; i < scm_count; i++)
+                put_handle(scm_handles[i]);
             return -EINVAL;
         }
 
@@ -436,16 +493,62 @@ static int send(struct libos_handle* handle, struct iovec* iov, size_t iov_len, 
         }
 
         switch (cmsg->cmsg_type) {
-            /* TODO: implement SCM_RIGHTS and SCM_CREDENTIALS */
-            case SCM_RIGHTS:
+            case SCM_RIGHTS: {
+                if (!inproc_is_enabled()) {
+                    /* Stock behaviour outside the in-enclave mode. */
+                    for (size_t i = 0; i < scm_count; i++)
+                        put_handle(scm_handles[i]);
+                    return -ENOSYS;
+                }
+                size_t n = (cmsg->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int);
+                if (n == 0 || scm_count + n > INPROC_SCM_MAX_FDS) {
+                    for (size_t i = 0; i < scm_count; i++)
+                        put_handle(scm_handles[i]);
+                    return -EINVAL;
+                }
+                int* fds = (int*)CMSG_DATA(cmsg);
+                for (size_t i = 0; i < n; i++) {
+                    struct libos_handle* h = get_fd_handle(fds[i], NULL, NULL);
+                    if (!h) {
+                        for (size_t j = 0; j < scm_count; j++)
+                            put_handle(scm_handles[j]);
+                        return -EBADF;
+                    }
+                    /* `get_fd_handle` returns a reference, now owned by the batch. */
+                    scm_handles[scm_count++] = h;
+                }
+                break;
+            }
+            /* TODO: implement SCM_CREDENTIALS */
             case SCM_CREDENTIALS:
+                for (size_t i = 0; i < scm_count; i++)
+                    put_handle(scm_handles[i]);
                 return -ENOSYS;
             default:
+                for (size_t i = 0; i < scm_count; i++)
+                    put_handle(scm_handles[i]);
                 return -EINVAL;
         }
 
         rest_msg_controllen -= CMSG_ALIGN(cmsg->cmsg_len);
         cmsg = (struct cmsghdr*)((char*)cmsg + CMSG_ALIGN(cmsg->cmsg_len));
+    }
+
+    if (scm_count > 0) {
+        /* Queue the batch under this connection's key before the data goes
+         * out, so the peer's receive can only observe data whose handles are
+         * already queued. The queue takes over the references. */
+        char key[sizeof(struct sockaddr_storage)];
+        size_t key_len = unix_scm_key(handle, key);
+        if (key_len == 0 ||
+                inproc_scm_send(key, key_len, scm_handles, scm_count) < 0) {
+            for (size_t i = 0; i < scm_count; i++)
+                put_handle(scm_handles[i]);
+            if (key_len == 0)
+                return -ENOTCONN;
+            return -ENOMEM;
+        }
+        scm_count = 0;
     }
 
     PAL_HANDLE pal_handle = __atomic_load_n(&handle->info.sock.pal_handle, __ATOMIC_ACQUIRE);
@@ -542,8 +645,51 @@ static int recv(struct libos_handle* handle, struct iovec* iov, size_t iov_len, 
     free(backing_buf);
 
     if (msg_control && msg_controllen_ptr) {
-        /* TODO: implement SCM_RIGHTS and SCM_CREDENTIALS (if sent by app) */
+        size_t control_capacity = *msg_controllen_ptr;
         *msg_controllen_ptr = 0;
+        if (ret == 0 && *out_size > 0 && inproc_is_enabled()) {
+            /* Deliver the oldest SCM_RIGHTS batch queued for this connection
+             * (patch 0005): install its handles into this process's own
+             * handle table and report them as an SCM_RIGHTS cmsg. Handles
+             * beyond the control buffer's capacity are closed, as on Linux
+             * (which additionally sets MSG_CTRUNC, not surfaced through this
+             * interface). */
+            char key[sizeof(struct sockaddr_storage)];
+            size_t key_len = unix_scm_key(handle, key);
+            if (key_len > 0) {
+                struct libos_handle* batch[INPROC_SCM_MAX_FDS];
+                size_t batch_count = 0;
+                if (inproc_scm_recv(key, key_len, batch, &batch_count) == 1) {
+                    size_t fits = (control_capacity >= CMSG_SPACE(sizeof(int)))
+                        ? (control_capacity - CMSG_SPACE(0)) / sizeof(int)
+                        : 0;
+                    if (fits > batch_count)
+                        fits = batch_count;
+                    int installed[INPROC_SCM_MAX_FDS];
+                    size_t n_installed = 0;
+                    for (size_t i = 0; i < batch_count; i++) {
+                        if (i < fits) {
+                            int fd = set_new_fd_handle(batch[i], /*fd_flags=*/0, NULL);
+                            if (fd >= 0) {
+                                installed[n_installed++] = fd;
+                                continue;
+                            }
+                        }
+                        put_handle(batch[i]);
+                    }
+                    if (n_installed > 0) {
+                        struct cmsghdr* cmsg = (struct cmsghdr*)msg_control;
+                        cmsg->cmsg_level = SOL_SOCKET;
+                        cmsg->cmsg_type = SCM_RIGHTS;
+                        cmsg->cmsg_len = CMSG_LEN(n_installed * sizeof(int));
+                        memcpy(CMSG_DATA(cmsg), installed,
+                               n_installed * sizeof(int));
+                        *msg_controllen_ptr = CMSG_SPACE(n_installed * sizeof(int));
+                    }
+                }
+            }
+        }
+        /* TODO: implement SCM_CREDENTIALS (if sent by app) */
     }
 
     return ret;

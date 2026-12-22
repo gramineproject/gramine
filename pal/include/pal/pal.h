@@ -312,6 +312,25 @@ void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fi
                                                     bool page_was_present));
 
 /*!
+ * \brief Register an upcall that limits the protection used for a memory
+ *        fault's access check (patch 0005)
+ *
+ * The SGX EDMM fault handler asks the bookkeeping layer for a faulting
+ * page's VMA protection and resolves the fault itself when the access is
+ * within that protection. A LibOS that manages some committed pages'
+ * hardware protections itself (below their VMAs' logical protections)
+ * registers this upcall to report the effective protection for such a
+ * page: given the faulting address and the VMA protection, it returns
+ * the protection the access check must use. The handler consults it only
+ * for pages the EDMM tracker records as committed; lazily allocated and
+ * never-committed pages keep the VMA protection, because their faults
+ * belong to the PAL's commit and fill machinery. Only the SGX PAL uses
+ * this upcall.
+ */
+void PalSetMemoryFaultProtLimitUpcall(pal_prot_flags_t (*fault_prot_limit)(
+    uintptr_t addr, pal_prot_flags_t vma_prot));
+
+/*!
  * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
  *
  * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
@@ -323,6 +342,15 @@ void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fi
  * no VMA is ever marked as fill-on-fault.
  */
 bool PalLazyPageFillSupported(void);
+
+/*
+ * Whether `PalVirtualMemoryProtect` really changes hardware page permissions on this PAL
+ * (as opposed to being a no-op). LibOS uses this as the gate for its in-enclave
+ * multi-process support (patch 0005): with a false answer, page permissions cannot be
+ * used to keep one process's private pages inaccessible while another process runs,
+ * and the feature stays disabled.
+ */
+bool PalPageProtectSupported(void);
 
 /*
  * PROCESS CREATION

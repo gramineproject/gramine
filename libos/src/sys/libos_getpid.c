@@ -5,6 +5,7 @@
  *                    Kailun Qin <kailun.qin@intel.com>
  */
 
+#include "libos_inproc.h"
 #include "libos_lock.h"
 #include "libos_process.h"
 #include "libos_rwlock.h"
@@ -49,6 +50,29 @@ long libos_syscall_setpgid(pid_t pid, pid_t pgid) {
         rwlock_write_unlock(&g_process_id_lock);
 
         /* TODO: inform parent about pgid change. */
+        return 0;
+    }
+
+    if (inproc_is_enabled()) {
+        /* Patch 0005: the target may be another in-enclave process; the
+         * design's per-syscall table sends this lookup through the local
+         * registry. Linux restricts the operation to a child of the caller
+         * in the same session. */
+        struct libos_process* target = lookup_process_by_pid(pid);
+        if (!target) {
+            return -ESRCH;
+        }
+        if (target->ppid != g_process.pid) {
+            return -ESRCH;
+        }
+
+        rwlock_write_lock(&g_process_id_lock);
+        if (target->sid != g_process.sid) {
+            rwlock_write_unlock(&g_process_id_lock);
+            return -EPERM;
+        }
+        target->pgid = (IDTYPE)pgid ?: target->pid;
+        rwlock_write_unlock(&g_process_id_lock);
         return 0;
     }
 

@@ -9,6 +9,7 @@
 
 #include "api.h"
 #include "libos_fs_pseudo.h"
+#include "libos_inproc.h"
 #include "libos_process.h"
 
 static int proc_pid_max_load(struct libos_dentry* dent, char** out_data, size_t* out_size) {
@@ -26,6 +27,80 @@ static int proc_pid_max_load(struct libos_dentry* dent, char** out_data, size_t*
         return ret;
     }
     assert((size_t)ret < buffer_size);
+
+    *out_data = buffer;
+    *out_size = buffer_size;
+    return 0;
+}
+
+/* `/proc/inproc_frames`: frame-layer accounting for in-enclave multi-process
+ * (patch 0005). The node is registered only when the manifest configures the
+ * feature; the load re-checks the runtime state, so with the feature off the
+ * file does not exist and the off position is unchanged. */
+static int proc_inproc_frames_load(struct libos_dentry* dent, char** out_data,
+                                   size_t* out_size) {
+    __UNUSED(dent);
+
+    if (!inproc_is_enabled())
+        return -ENOENT;
+
+    size_t frames, file_frames, pool_used, pool_pages;
+    int ret = inproc_frames_stats(&frames, &file_frames, &pool_used, &pool_pages);
+    if (ret < 0)
+        return ret;
+
+    size_t buffer_size = 128;
+    char* buffer = malloc(buffer_size);
+    if (!buffer)
+        return -ENOMEM;
+
+    ret = snprintf(buffer, buffer_size,
+                   "frames %zu file_frames %zu pool_used %zu pool_pages %zu\n",
+                   frames, file_frames, pool_used, pool_pages);
+    if (ret < 0 || (size_t)ret >= buffer_size) {
+        free(buffer);
+        return -EOVERFLOW;
+    }
+
+    *out_data = buffer;
+    *out_size = buffer_size;
+    return 0;
+}
+
+/* `/proc/inproc_sched`: scheduler and forced-arbitration state for
+ * in-enclave multi-process (patch 0005): whether the arbitration timer is
+ * armed, the live process count, the reservation count (live processes
+ * plus creations in flight) and the total arbitration deliveries. Same
+ * registration rule as `/proc/inproc_frames`. */
+static int proc_inproc_sched_load(struct libos_dentry* dent, char** out_data,
+                                  size_t* out_size) {
+    __UNUSED(dent);
+
+    if (!inproc_is_enabled())
+        return -ENOENT;
+
+    int armed;
+    size_t processes, managed, preparing;
+    unsigned long long interrupts;
+    unsigned long long switches;
+    int ret = inproc_sched_stats(&armed, &processes, &managed, &preparing, &interrupts,
+                                 &switches);
+    if (ret < 0)
+        return ret;
+
+    size_t buffer_size = 160;
+    char* buffer = malloc(buffer_size);
+    if (!buffer)
+        return -ENOMEM;
+
+    ret = snprintf(buffer, buffer_size,
+                   "armed %d processes %zu managed %zu preparing %zu interrupts %llu "
+                   "switches %llu\n",
+                   armed, processes, managed, preparing, interrupts, switches);
+    if (ret < 0 || (size_t)ret >= buffer_size) {
+        free(buffer);
+        return -EOVERFLOW;
+    }
 
     *out_data = buffer;
     *out_size = buffer_size;
@@ -76,6 +151,10 @@ int init_procfs(void) {
     pseudo_add_str(root, "meminfo", &proc_meminfo_load);
     pseudo_add_str(root, "cpuinfo", &proc_cpuinfo_load);
     pseudo_add_str(root, "stat", &proc_stat_load);
+    if (inproc_config_enabled()) {
+        pseudo_add_str(root, "inproc_frames", &proc_inproc_frames_load);
+        pseudo_add_str(root, "inproc_sched", &proc_inproc_sched_load);
+    }
 
     pseudo_add_link(root, "self", &proc_self_follow_link);
 

@@ -3,7 +3,9 @@ PalVirtualMemoryFree
 PalVirtualMemoryProtect
 PalSetMemoryBookkeepingUpcalls
 PalSetLazyPageFillUpcall
+PalSetMemoryFaultProtLimitUpcall
 PalLazyPageFillSupported
+PalPageProtectSupported
 PalThreadCreate
 PalThreadYieldExecution
 PalThreadExit

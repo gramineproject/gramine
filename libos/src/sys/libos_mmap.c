@@ -12,6 +12,7 @@
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_page_cache.h"
 #include "libos_trusted_pages.h"
@@ -62,6 +63,26 @@ static int check_prot(int prot) {
     }
 
     return 0;
+}
+
+/* Patch 0005: drops the current process's view of the shared-zone range
+ * [`begin`, `end`), part of the shared VMA starting at `vma_addr` with length
+ * `vma_length`. The pages are freed only when this drop removes the whole
+ * allocation and its last registry reference; otherwise the range is sealed
+ * (the next process's switch-in re-applies its own recorded protections for its
+ * view of the allocation). */
+static void inproc_shared_unmap(void* vma_addr, size_t vma_length, uintptr_t begin,
+                                uintptr_t end) {
+    bool whole_vma = begin == (uintptr_t)vma_addr
+                     && end == (uintptr_t)vma_addr + vma_length;
+    bool last = whole_vma && inproc_shared_release(vma_addr);
+    if (last) {
+        if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+            BUG();
+        }
+    } else if (PalVirtualMemoryProtect((void*)begin, end - begin, 0) < 0) {
+        BUG();
+    }
 }
 
 long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long prot,
@@ -164,6 +185,14 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
     if ((flags & MAP_SHARED) && hdl && hdl->fs && !strcmp(hdl->fs->name, "untrusted_shm")) {
         memory_range_start = g_pal_public_state->shared_address_start;
         memory_range_end = g_pal_public_state->shared_address_end;
+    } else if (inproc_is_enabled() && (flags & MAP_SHARED)
+               && !(hdl && hdl->type == TYPE_CHROOT_ENCRYPTED)) {
+        /* Patch 0005: explicitly shared mappings (anonymous or file-backed) live in
+         * the in-enclave shared zone, at the same address for every process. The PAL
+         * shared range (untrusted host memory, used by "untrusted_shm" above) and
+         * the page-cache path for encrypted files keep their existing ranges. */
+        memory_range_start = inproc_shared_base();
+        memory_range_end = inproc_shared_end();
     } else {
         memory_range_start = g_pal_public_state->memory_address_start;
         memory_range_end = g_pal_public_state->memory_address_end;
@@ -210,7 +239,9 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
                     trusted_page_unmap_range(vma, begin, end);
                 }
 
-                if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+                if (inproc_is_enabled() && inproc_addr_is_shared((void*)begin)) {
+                    inproc_shared_unmap(vma->addr, vma->length, begin, end);
+                } else if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
                     BUG();
                 }
             }
@@ -289,6 +320,17 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long 
         bkeep_remove_tmp_vma(tmp_vma);
     }
 
+    if (ret == 0 && inproc_is_enabled() && inproc_addr_is_shared((void*)addr)) {
+        /* Patch 0005: mark the record as an explicitly shared mapping and register
+         * the allocation for reference counting (fork inheritance, exit cleanup). */
+        if (bkeep_vma_set_inproc_shared((void*)addr) < 0) {
+            BUG();
+        }
+        if (inproc_shared_register((void*)addr, length) < 0) {
+            BUG();
+        }
+    }
+
 out_handle:
     if (hdl) {
         put_handle(hdl);
@@ -351,6 +393,12 @@ long libos_syscall_mprotect(void* addr, size_t length, int prot) {
     if (ret < 0) {
         return pal_to_unix_errno(ret);
     }
+    if (inproc_is_enabled()) {
+        /* The blanket application above also unseals pages the inproc
+         * frame layer keeps sealed until first touch; restore the seal
+         * now that the final host protection is in place. */
+        inproc_mprotect_reseal((uintptr_t)addr, (uintptr_t)addr + length);
+    }
 
     return 0;
 }
@@ -409,7 +457,9 @@ long libos_syscall_munmap(void* _addr, size_t length) {
             BUG();
         }
 
-        if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+        if (inproc_is_enabled() && inproc_addr_is_shared((void*)begin)) {
+            inproc_shared_unmap(vma->addr, vma->length, begin, end);
+        } else if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
             BUG();
         }
 
@@ -533,7 +583,8 @@ long libos_syscall_madvise(unsigned long start, size_t len_in, int behavior) {
             return -ENOSYS; // Not implemented
 
         case MADV_DONTNEED: {
-            return madvise_dontneed_range(start, start + len);
+            long mv_ret = madvise_dontneed_range(start, start + len);
+            return mv_ret;
         }
     }
     return -EINVAL;

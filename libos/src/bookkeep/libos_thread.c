@@ -16,6 +16,7 @@
 #include "libos_defs.h"
 #include "libos_flags_conv.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -128,6 +129,7 @@ static int init_main_thread(void) {
     struct libos_thread* cur_thread = get_cur_thread();
     if (cur_thread) {
         /* Thread already initialized (e.g. received via checkpoint). */
+        cur_thread->process = &g_init_process;
         add_thread(cur_thread);
         assert(cur_thread->tid);
         return init_id_ranges(cur_thread->tid);
@@ -142,6 +144,7 @@ static int init_main_thread(void) {
     if (!cur_thread) {
         return -ENOMEM;
     }
+    cur_thread->process = &g_init_process;
 
     cur_thread->tid = get_new_id(/*move_ownership_to=*/0);
     if (!cur_thread->tid) {
@@ -274,6 +277,9 @@ struct libos_thread* get_new_thread(void) {
     if (!thread) {
         return NULL;
     }
+    /* The new thread joins the current thread's process (patch 0005); the in-enclave
+     * fork path reassigns it to the child process before starting it. */
+    thread->process = get_cur_process();
 
     struct libos_thread* cur_thread = get_cur_thread();
     size_t groups_size = cur_thread->groups_info.count * sizeof(cur_thread->groups_info.groups[0]);
@@ -301,6 +307,17 @@ struct libos_thread* get_new_thread(void) {
     thread->egid      = cur_thread->egid;
     thread->suid      = cur_thread->suid;
     thread->sgid      = cur_thread->sgid;
+
+    /* Scheduling values are per thread and inherited at creation (patch
+     * 0005); the defaults are the zero values `alloc_new_thread` left. A
+     * forked child of a creator with `sched_reset_on_fork` starts from
+     * the defaults instead; that reset is applied on the new-process
+     * path in `inproc_clone_process`, not here, so a new thread of the
+     * same process always inherits. */
+    thread->sched_policy        = cur_thread->sched_policy;
+    thread->sched_rt_priority   = cur_thread->sched_rt_priority;
+    thread->sched_nice          = cur_thread->sched_nice;
+    thread->sched_reset_on_fork = cur_thread->sched_reset_on_fork;
 
     thread->stack     = cur_thread->stack;
     thread->stack_top = cur_thread->stack_top;
@@ -470,6 +487,39 @@ bool check_last_thread(bool mark_self_dead) {
     return ret;
 }
 
+/*
+ * Checks whether there are any other threads of the caller's process on
+ * `g_thread_list` (patch 0005). LibOS-internal threads (process == NULL) do not count.
+ * If `mark_self_dead` is true additionally takes us off the `g_thread_list`.
+ */
+bool check_last_thread_of_process(bool mark_self_dead) {
+    struct libos_thread* self = get_cur_thread();
+    struct libos_process* self_process = self->process;
+    bool ret = true;
+
+    lock(&g_thread_list_lock);
+
+    struct libos_thread* thread;
+    LISTP_FOR_EACH_ENTRY(thread, &g_thread_list, list) {
+        if (thread != self && thread->process == self_process) {
+            ret = false;
+            break;
+        }
+    }
+
+    if (mark_self_dead) {
+        LISTP_DEL_INIT(self, &g_thread_list, list);
+    }
+
+    unlock(&g_thread_list_lock);
+
+    if (mark_self_dead) {
+        put_thread(self);
+    }
+
+    return ret;
+}
+
 /* This function is called by async worker thread to wait on thread->clear_child_tid_pal to be
  * zeroed (PAL does it when thread finally exits). Since it is a callback to async worker thread,
  * this function must follow the `void (*callback) (IDTYPE caller, void* arg)` signature. */
@@ -482,6 +532,19 @@ void cleanup_thread(IDTYPE caller, void* arg) {
     /* wait on clear_child_tid_pal; this signals that PAL layer exited child thread */
     while (__atomic_load_n(&thread->clear_child_tid_pal, __ATOMIC_ACQUIRE) != 0)
         CPU_RELAX();
+
+    if (inproc_is_enabled() && thread->process && thread->clear_child_tid) {
+        /* Patch 0005: the release below writes to the owning process's user
+         * memory and wakes its futex; it must be decided against the
+         * process's activation state under the scheduler lock, or a window
+         * switch interposing between the check and the write drops the
+         * release or writes into a just-sealed window. `inproc_tid_release`
+         * performs it (immediately when the process is active, deferred to
+         * its next activation when not) and consumes this thread reference. */
+        if (inproc_tid_release(thread)) {
+            return;
+        }
+    }
 
     /* notify parent if any */
     release_clear_child_tid(thread->clear_child_tid);
@@ -590,6 +653,10 @@ BEGIN_CP_FUNC(thread) {
         }
 
         new_thread->pal_handle = NULL;
+        /* `process` is an instance-local pointer (the parent's &g_init_process or
+         * heap object); it names no store object, so it cannot be carried over:
+         * rs_thread rebinds it to this instance's restored process. */
+        new_thread->process = NULL;
 
         size_t mask_off = ADD_CP_OFFSET(GET_CPU_MASK_LEN() * sizeof(*thread->cpu_affinity_mask));
         new_thread->cpu_affinity_mask = (void*)(base + mask_off);
@@ -646,6 +713,13 @@ BEGIN_RS_FUNC(thread) {
     }
     CP_REBASE(thread->handle_map);
     CP_REBASE(thread->signal_dispositions);
+
+    /* The checkpointed `process` pointer is the parent instance's raw address
+     * (cp_thread NULLs it for exactly this reason): rebind the thread to this
+     * instance's restored process, which rs_process_description installed in
+     * g_init_process. Without this the thread keeps a pointer into whatever
+     * happens to sit at the parent's address in this instance's layout. */
+    thread->process = &g_init_process;
 
     if (!create_lock(&thread->lock)) {
         return -ENOMEM;
