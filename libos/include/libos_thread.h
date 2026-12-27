@@ -333,7 +333,9 @@ static inline void inc_pending_thread_cleanups(struct libos_thread* thread) {
 static inline void dec_pending_thread_cleanups(struct libos_thread* thread) {
     if (thread->pal_handle == g_pal_public_state->first_thread)
         return;
-    __atomic_fetch_sub(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELEASE);
+    uint64_t prev_cnt = __atomic_fetch_sub(&g_pending_thread_cleanups_cnt, 1, __ATOMIC_RELEASE);
+    assert(prev_cnt > 0);
+    __UNUSED(prev_cnt);
 }
 
 /* Waits until the counter drops to zero. */
