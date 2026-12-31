@@ -39,6 +39,7 @@
 
 #include "libos_fs.h"
 #include "libos_fs_encrypted.h"
+#include "libos_page_cache.h"
 #include "libos_vma.h"
 #include "perm.h"
 #include "stat.h"
@@ -470,6 +471,9 @@ static ssize_t chroot_encrypted_read(struct libos_handle* hdl, void* buf, size_t
     if (ret < 0)
         return ret;
     assert(actual_count <= count);
+    /* Resident mapping pages may hold newer content than the backing (stores through a
+     * mapping that were not written back yet): overlay them onto the read result. */
+    page_cache_sync_after_read(hdl, buf, actual_count, *pos);
     *pos += actual_count;
     return actual_count;
 }
@@ -501,10 +505,15 @@ static ssize_t chroot_encrypted_write(struct libos_handle* hdl, const void* buf,
     if (hdl->inode->size < *pos)
         hdl->inode->size = *pos;
 
+    /* Keep resident mapping pages in sync with what was just written, so a store
+     * through this path is visible through mappings immediately (and vice versa). */
+    page_cache_update_after_write(hdl, buf, actual_count, actual_pos);
+
     size_t new_size = hdl->inode->size;
     unlock(&hdl->inode->lock);
 
-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
+    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
+                             (uint64_t)actual_pos, (uint64_t)(actual_pos + actual_count));
     return (ssize_t)actual_count;
 }
 
@@ -529,7 +538,8 @@ static int chroot_encrypted_truncate(struct libos_handle* hdl, file_off_t size) 
     hdl->inode->size = size;
     unlock(&hdl->inode->lock);
 
-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
+    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
+                             /*reload_end=*/0);
     return 0;
 }
 
@@ -541,6 +551,23 @@ static int chroot_encrypted_stat(struct libos_dentry* dent, struct stat* buf) {
         return -EACCES;
 
     return generic_inode_stat(dent, buf);
+}
+
+/* With the page cache active (EDMM), mappings of encrypted files are demand-paged and
+ * coherent with the syscall path, like on Linux; otherwise the pristine emulated
+ * implementation is used, unchanged. */
+static int chroot_encrypted_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot,
+                                 int flags, uint64_t offset, size_t* valid_size) {
+    if (page_cache_enabled())
+        return page_cache_mmap(hdl, addr, size, prot, flags, offset, valid_size);
+    return generic_emulated_mmap(hdl, addr, size, prot, flags, offset, valid_size);
+}
+
+static int chroot_encrypted_msync(struct libos_handle* hdl, void* addr, size_t size, int prot,
+                                  int flags, uint64_t offset) {
+    if (page_cache_enabled())
+        return page_cache_msync(hdl, addr, size, prot, flags, offset);
+    return generic_emulated_msync(hdl, addr, size, prot, flags, offset);
 }
 
 struct libos_fs_ops chroot_encrypted_fs_ops = {
@@ -555,8 +582,8 @@ struct libos_fs_ops chroot_encrypted_fs_ops = {
     .close      = &chroot_encrypted_close,
     .checkpoint = &chroot_encrypted_checkpoint,
     .migrate    = &chroot_encrypted_migrate,
-    .mmap       = &generic_emulated_mmap,
-    .msync      = &generic_emulated_msync,
+    .mmap       = &chroot_encrypted_mmap,
+    .msync      = &chroot_encrypted_msync,
     .fchmod     = &chroot_encrypted_fchmod,
 };
 

@@ -125,6 +125,23 @@ int ocall_ioctl(int fd, unsigned int cmd, unsigned long arg);
 int ocall_get_quote(const sgx_report_t* report, char** quote, size_t* quote_len);
 
 /*!
+ * \brief Execute untrusted code in PAL to load the trusted-file page list.
+ *
+ * \param[out] data      Contents of the `<app>.pagelist` file (allocated via mmap() in the
+ *                       host part; this function copies it into enclave memory and returns
+ *                       the copy; the caller gets the ownership of the copy).
+ * \param[out] data_len  Length of the page list in bytes.
+ *
+ * \returns 0 on success, negative Linux error code otherwise.
+ *
+ * The host part locates the file by the naming convention (same application name as the
+ * manifest and the sigstruct, with the `.pagelist` suffix). The obtained bytes are not
+ * validated in any way; the caller must verify them against the root hash anchored in the
+ * manifest before use.
+ */
+int ocall_load_page_list(char** data, size_t* data_len);
+
+/*!
  * \brief Execute untrusted code in PAL to obtain Target Info of the Quoting Enclave (QE).
  *
  * \param[out] qe_targetinfo      Retrieved Quoting Enclave's target info; buffer must be provided

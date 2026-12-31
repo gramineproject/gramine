@@ -3,6 +3,8 @@
 # Copyright (C) 2021 Intel Corporation
 #                    Borys Popławski <borysp@invisiblethingslab.com>
 
+import pathlib
+
 import click
 import voluptuous
 
@@ -53,6 +55,26 @@ def main(ctx, string, define, infile, outfile, check, chroot):
 
     manifest.expand_all_trusted_files(chroot=chroot)
     manifest.dump(outfile)
+
+    if manifest.page_list_data:
+        # The merged trusted-file page list is a binary sidecar file, located by
+        # the same naming convention as the manifest and the sigstruct:
+        # template `X.manifest.template` renders to `X.manifest`, and the list
+        # is `X.pagelist` next to it. It cannot be placed for a manifest written
+        # to stdout.
+        name = getattr(outfile, 'name', None)
+        if not name or name == '<stdout>':
+            ctx.fail('manifest carries a trusted-file page list, which must be '
+                     'written to a .pagelist file next to the output manifest; '
+                     'specify an output file')
+        path = pathlib.Path(name)
+        if path.name.endswith('.manifest.sgx'):
+            stem = path.name[:-len('.manifest.sgx')]
+        elif path.name.endswith('.manifest'):
+            stem = path.name[:-len('.manifest')]
+        else:
+            stem = path.name
+        path.with_name(stem + '.pagelist').write_bytes(manifest.page_list_data)
 
 if __name__ == '__main__':
     main() # pylint: disable=no-value-for-parameter

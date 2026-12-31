@@ -52,6 +52,47 @@ static void sgx_emodpe(uint64_t addr, uint64_t prot) {
     /* `EMODPE` does not return errors, it can only fault. */
 }
 
+/* Copies the committed page at `src_addr` into the pending (EAUG'ed, not yet accepted)
+ * page at `dst_addr`, giving the destination the permissions `prot` in the same step
+ * (`ENCLU[EACCEPTCOPY]`). Until this instruction runs, the destination page cannot be
+ * accessed by any enclave thread (every access faults), so its contents are never
+ * observable in a partially prepared state. */
+static int sgx_eacceptcopy(uint64_t dst_addr, uint64_t src_addr, uint64_t prot) {
+    alignas(64) sgx_arch_sec_info_t secinfo = {
+        .flags = (SGX_PAGE_TYPE_REG << SGX_SECINFO_FLAGS_TYPE_SHIFT) | prot,
+    };
+    /* Same error convention as `sgx_eaccept`. */
+    return -enclu(EACCEPTCOPY, (uint64_t)&secinfo, dst_addr, src_addr);
+}
+
+/*
+ * Publishes the contents of the committed page at `src_addr` into the lazily allocated
+ * page at `addr` (which the host kernel has added in the pending state, but which has
+ * not been accepted yet) with protection `prot`. Used by the lazy-page fill path: the
+ * fill upcall prepares the page's contents in a bounce page, and this function makes
+ * them visible at `addr` atomically together with the page's final permissions.
+ */
+int sgx_edmm_accept_copy_page(uintptr_t addr, uintptr_t src_addr, pal_prot_flags_t prot) {
+    uint64_t prot_flags = PAL_TO_SGX_PROT(prot);
+
+    if (prot_flags & SGX_SECINFO_FLAGS_W) {
+        /* HW limitation (same as in `sgx_edmm_add_pages`). */
+        prot_flags |= SGX_SECINFO_FLAGS_R;
+    }
+
+    /* No permission extension step is needed before the copy (unlike the
+     * accept flow in `sgx_edmm_add_pages`): EACCEPTCOPY takes the page's final
+     * permissions from its SECINFO directly, including execute. Extending the
+     * pending page first (EMODPE) would move it out of the pending state this
+     * instruction requires its destination to be in. */
+    int ret = sgx_eacceptcopy(addr, src_addr, prot_flags);
+    if (ret < 0) {
+        log_error("failed to publish filled page at address %#lx: %d", addr, ret);
+        return ret;
+    }
+    return 0;
+}
+
 int sgx_edmm_add_pages(uint64_t addr, size_t count, uint64_t prot) {
     int ret;
 
@@ -321,6 +362,12 @@ static int unset_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t
     return 0;
 }
 
+static int set_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t page_count,
+                                                  void* unused __attribute__((unused))) {
+    set_enclave_lazy_commit_pages(start_addr, page_count);
+    return 0;
+}
+
 static void copy_bitvector_with_offset(uint8_t* dest_bitvector, const uint8_t* src_bitvector,
                                        size_t src_offset_bits, size_t size_bits) {
     assert(dest_bitvector != NULL);
@@ -486,6 +533,39 @@ int uncommit_then_lazy_realloc_pages(uintptr_t start_addr, size_t page_count) {
 
     return walk_pages(start_addr, page_count, /*walk_set_pages=*/false,
                       sgx_edmm_remove_then_lazy_realloc_pages_callback, /*arg=*/NULL,
+                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
+}
+
+/* Marks lazily allocated pages as committed in the tracker without touching their
+ * contents or permissions (for pages published by `sgx_edmm_accept_copy_page`, whose
+ * acceptance did not go through the commit callbacks above). */
+int mark_lazy_pages_committed(uintptr_t start_addr, size_t page_count) {
+    assert(g_enclave_lazy_commit_page_tracker);
+    assert(completely_within_tracked_range(start_addr, page_count));
+
+    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
+    if (ret < 0)
+        return ret;
+
+    return walk_pages(start_addr, page_count, /*walk_set_pages=*/true,
+                      unset_enclave_lazy_commit_pages_callback, /*arg=*/NULL,
+                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
+}
+
+/* Marks lazily allocated pages as not committed in the tracker without touching the
+ * pages themselves (the counterpart of `mark_lazy_pages_committed`). Used to return a
+ * page whose fill failed to the lazy state: the next fault on the page takes the
+ * fill path again. */
+int mark_lazy_pages_uncommitted(uintptr_t start_addr, size_t page_count) {
+    assert(g_enclave_lazy_commit_page_tracker);
+    assert(completely_within_tracked_range(start_addr, page_count));
+
+    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
+    if (ret < 0)
+        return ret;
+
+    return walk_pages(start_addr, page_count, /*walk_set_pages=*/false,
+                      set_enclave_lazy_commit_pages_callback, /*arg=*/NULL,
                       /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
 }
 
