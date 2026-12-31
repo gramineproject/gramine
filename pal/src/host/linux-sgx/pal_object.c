@@ -34,6 +34,8 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
     }
     memset(fds, 0, count * sizeof(*fds));
 
+    bool have_handshake_error = false;
+
     for (size_t i = 0; i < count; i++) {
         PAL_HANDLE handle = handle_array[i];
         /* If `handle` does not have a host fd, just ignore it. */
@@ -51,9 +53,21 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
             fds[i].fd = handle->generic.fd;
             fds[i].events = fdevents;
 
-            if (handle->hdr.type == PAL_TYPE_PIPE) {
-                while (!__atomic_load_n(&handle->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
-                    CPU_RELAX();
+            if (handle->hdr.type == PAL_TYPE_PIPE || handle->hdr.type == PAL_TYPE_PIPECLI) {
+                if (!pipe_handshake_wait(handle)) {
+                    /* A pipe whose handshake failed or did not resolve within the bound is
+                     * reported as an error event on this handle alone (the event translation
+                     * below turns the PAL_HANDLE_FD_ERROR flag into PAL_WAIT_ERROR, which the
+                     * LibOS maps to the per-fd error event, e.g. EPOLLERR). It must not fail
+                     * the whole multi-handle wait: callers such as a language runtime's
+                     * netpoller treat an error return from the wait itself (e.g. epoll_wait
+                     * failing with ENOTCONN) as fatal, while a per-fd error event is the
+                     * normal poll semantics for one dead member of the set. Exclude the
+                     * handle from the host poll and let the remaining handles wait
+                     * normally. */
+                    handle->flags |= PAL_HANDLE_FD_ERROR;
+                    fds[i].fd = -1;
+                    have_handshake_error = true;
                 }
             }
         } else {
@@ -61,49 +75,169 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
         }
     }
 
-    int ret = ocall_poll(fds, count, timeout_us);
-
-    if (ret < 0) {
-        ret = unix_to_pal_error(ret);
-        goto out;
-    } else if (ret == 0) {
-        /* timed out */
-        ret = PAL_ERROR_TRYAGAIN;
-        goto out;
+    /* A listening pipe handle (PAL_TYPE_PIPESRV) can hold accepted connections
+     * in its pending and ready lists while its host fd shows nothing: an accept
+     * call consumed the host connection and its handshake half completes in the
+     * background (on a helper thread), invisible to the host poll. Readiness
+     * for such a handle is a state (a connection completed), not a host-fd
+     * edge. A poll-driven accept loop (the shape language runtimes use: wait
+     * for readability, accept, wait again) must observe the completed
+     * connection on every wait, or it is stranded and the peer's request is
+     * never served.
+     *
+     * The host fd's readability is never authoritative for such a handle: a
+     * connection can arrive at any moment during the wait and be drained from
+     * the backlog by the accept path before this wait's poll re-checks the fd,
+     * and a connection already swept into the ready list does not touch the fd
+     * at all. A single host poll for the caller's whole timeout can therefore
+     * sleep through a completed connection in both cases (arriving mid-poll,
+     * or completed before the wait began), and the list re-check below, which
+     * runs only after a poll return, is never reached. So whenever a listening
+     * handle is in the wait set at all, slice the host poll and re-check the
+     * lists between slices, so a connection completed before or during the
+     * wait is presented, within one slice of its completion. Each slice blocks
+     * in the host poll; this is not a spin. */
+    bool have_srv = false;
+    for (size_t i = 0; i < count; i++) {
+        PAL_HANDLE handle = handle_array[i];
+        if (handle && handle->hdr.type == PAL_TYPE_PIPESRV) {
+            have_srv = true;
+            break;
+        }
     }
 
-    for (size_t i = 0; i < count; i++) {
-        ret_events[i] = 0;
+    uint64_t deadline_us = 0;
+    /* Last remaining time on the caller's budget observed inside the sliced
+     * wait, for the write-back at `out` below. */
+    uint64_t last_remaining_us = 0;
+    if (have_srv) {
+        uint64_t now_us;
+        if (_PalSystemTimeQuery(&now_us) == 0) {
+            deadline_us = timeout_us ? now_us + *timeout_us : UINT64_MAX;
+            last_remaining_us = timeout_us ? *timeout_us : 0;
+        } else {
+            /* Cannot slice without a clock: fall back to a single wait. */
+            have_srv = false;
+        }
+    }
 
-        PAL_HANDLE handle = handle_array[i];
-        if (!handle || !(handle->flags & (PAL_HANDLE_FD_READABLE | PAL_HANDLE_FD_WRITABLE))) {
-            /* We skipped this fd. */
-            continue;
+    int ret;
+    while (true) {
+        uint64_t slice_us = 0;
+        uint64_t* wait_timeout = timeout_us;
+        if (have_srv) {
+            uint64_t now_us;
+            if (_PalSystemTimeQuery(&now_us) != 0 || now_us >= deadline_us) {
+                ret = PAL_ERROR_TRYAGAIN;
+                goto out;
+            }
+            uint64_t remaining = deadline_us - now_us;
+            last_remaining_us = remaining;
+            slice_us = remaining < 10000 ? remaining : 10000;
+            wait_timeout = &slice_us;
         }
 
-        if (fds[i].revents & POLLIN)
-            ret_events[i] |= PAL_WAIT_READ;
-        if (fds[i].revents & POLLOUT)
-            ret_events[i] |= PAL_WAIT_WRITE;
+        for (size_t i = 0; i < count; i++)
+            fds[i].revents = 0;
 
-        /* FIXME: something is wrong here, it reads and writes to flags without any locks... */
+        ret = ocall_poll(fds, count, wait_timeout);
+        if (ret < 0) {
+            ret = unix_to_pal_error(ret);
+            goto out;
+        }
 
-        /* report error events on this FD */
-        if (fds[i].revents & (POLLERR | POLLNVAL))
-            handle->flags |= PAL_HANDLE_FD_ERROR;
-        if (handle->flags & PAL_HANDLE_FD_ERROR)
-            ret_events[i] |= PAL_WAIT_ERROR;
+        bool any_events = false;
+        for (size_t i = 0; i < count; i++) {
+            ret_events[i] = 0;
 
-        /* report hang-up events on this FD */
-        if (fds[i].revents & (POLLHUP | POLLRDHUP))
-            handle->flags |= PAL_HANDLE_FD_HANG_UP;
-        if (handle->flags & PAL_HANDLE_FD_HANG_UP)
-            ret_events[i] |= PAL_WAIT_HANG_UP;
+            PAL_HANDLE handle = handle_array[i];
+            if (!handle || !(handle->flags & (PAL_HANDLE_FD_READABLE | PAL_HANDLE_FD_WRITABLE))) {
+                /* We skipped this fd. */
+                continue;
+            }
+
+            if (fds[i].revents & POLLIN)
+                ret_events[i] |= PAL_WAIT_READ;
+            if (fds[i].revents & POLLOUT)
+                ret_events[i] |= PAL_WAIT_WRITE;
+
+            /* FIXME: something is wrong here, it reads and writes to flags without any locks... */
+
+            /* report error events on this FD */
+            if (fds[i].revents & (POLLERR | POLLNVAL))
+                handle->flags |= PAL_HANDLE_FD_ERROR;
+            if (handle->flags & PAL_HANDLE_FD_ERROR)
+                ret_events[i] |= PAL_WAIT_ERROR;
+
+            /* report hang-up events on this FD */
+            if (fds[i].revents & (POLLHUP | POLLRDHUP))
+                handle->flags |= PAL_HANDLE_FD_HANG_UP;
+            if (handle->flags & PAL_HANDLE_FD_HANG_UP)
+                ret_events[i] |= PAL_WAIT_HANG_UP;
+
+            /* A listener with a completed connection (queued, or still on the
+             * pending list with its handshake done) is readable, whatever its
+             * (drained) host fd says; the accept call that follows sweeps the
+             * pending list and hands the connection out. */
+            if (handle->hdr.type == PAL_TYPE_PIPESRV && (events[i] & PAL_WAIT_READ) &&
+                !(ret_events[i] & PAL_WAIT_READ)) {
+                spinlock_lock(&handle->pipe.lock);
+                bool ready = handle->pipe.srv_accepted_head != NULL;
+                if (!ready) {
+                    struct pipe_accepted_entry* e = handle->pipe.srv_pending_head;
+                    while (e) {
+                        PAL_HANDLE clnt = (PAL_HANDLE)e->client_handle;
+                        if (__atomic_load_n(&clnt->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
+                            ready = true;
+                            break;
+                        }
+                        e = e->next;
+                    }
+                }
+                spinlock_unlock(&handle->pipe.lock);
+                if (ready)
+                    ret_events[i] |= PAL_WAIT_READ;
+            }
+
+            if (ret_events[i])
+                any_events = true;
+        }
+
+        if (any_events || have_handshake_error) {
+            /* If the host poll timed out but a handshake error was recorded
+             * above, the error event is delivered instead of a bare timeout. */
+            ret = 0;
+            goto out;
+        }
+        if (!have_srv) {
+            /* timed out */
+            ret = PAL_ERROR_TRYAGAIN;
+            goto out;
+        }
+        /* Nothing yet, and a listening handle is in the set: wait another
+         * slice and re-check its lists, until the caller's deadline. */
     }
 
-    ret = 0;
-
 out:
+    if (have_srv && timeout_us) {
+        /* The sliced wait above polls on a local per-slice timeout, so the
+         * remaining-time write-back that ocall_poll performs on the
+         * single-wait path (where it receives the caller's own pointer)
+         * never reaches the caller's variable. Restore that contract on
+         * every exit from the sliced wait: report the time left until the
+         * deadline, zero once it has passed. Callers rely on it (the LibOS
+         * epoll path, for one, asserts the timeout reads as fully consumed
+         * when the wait reports a timeout). If the clock cannot be read at
+         * this point, fall back to the last remaining value observed
+         * inside the loop rather than leaving the caller's original
+         * value in place. */
+        uint64_t now_us;
+        if (_PalSystemTimeQuery(&now_us) == 0) {
+            *timeout_us = deadline_us > now_us ? deadline_us - now_us : 0;
+        } else {
+            *timeout_us = last_remaining_us;
+        }
+    }
     if (!allocate_on_stack) {
         free(fds);
     }

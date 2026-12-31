@@ -29,6 +29,22 @@ struct pal_handle_thread {
 /* RPC streams are encrypted with 256-bit AES keys */
 typedef uint8_t PAL_SESSION_KEY[32];
 
+/*
+ * One accepted connection of a listening pipe (PAL_TYPE_PIPESRV), tracked from
+ * host-accept until it is handed out. An entry sits on the listener's pending list
+ * while the accept side's work for that connection is still in flight, and moves to
+ * the ready queue only once that work is entirely done, i.e. its half of the pipe
+ * handshake has completed successfully; host-accept alone, handle creation alone,
+ * or a started-but-unfinished handshake do not make a connection ready, and such
+ * connections never appear in the ready queue. Entries are consumed by
+ * `pipe_waitforclient()` in arrival order. `client_handle` is a PAL_HANDLE of type
+ * PAL_TYPE_PIPECLI.
+ */
+struct pipe_accepted_entry {
+    void* client_handle;
+    struct pipe_accepted_entry* next;
+};
+
 typedef struct {
     /*
      * Here we define the internal structure of PAL_HANDLE.
@@ -57,8 +73,19 @@ typedef struct {
             bool is_server;
             PAL_SESSION_KEY session_key;
             bool handshake_done;
+            bool handshake_failed;
             void* ssl_ctx;
             void* handshake_helper_thread_hdl;
+            /*
+             * Number of live references to this handle from the handshake machinery:
+             * one held by the handle's owner and, while a handshake helper thread
+             * exists, one held by the helper. Accessed only atomically. The handle's
+             * memory, `ssl_ctx` and host fd are released by whoever drops the last
+             * reference (see `pipe_drop_handshake_ref()` in pal_pipes.c), which is
+             * what keeps a teardown that runs into the handshake backstop from
+             * freeing the handle under a helper still inside its handshake attempt.
+             */
+            uint32_t handshake_refs;
             /*
              * This lock guards accesses to ssl_ctx (a wrapper around mbedTLS SSL/TLS context; the
              * only crypto adapter currently used in Gramine). By design, an mbedTLS SSL/TLS context
@@ -84,6 +111,38 @@ typedef struct {
              * simultaneously operating on the pipe is a rare scenario.
              */
             spinlock_t lock;
+            /*
+             * Listening-pipe (PAL_TYPE_PIPESRV) accept state; unused for other pipe
+             * types. There is no background accept thread: `pipe_waitforclient()`
+             * drives the accept work (host accept plus the accepted end's handshake
+             * half) on its caller's thread, and the two lists below are the hand-off
+             * between such calls. `srv_pending_*` holds connections that were
+             * accepted but whose handshake half is still in flight; `srv_accepted_*`
+             * holds accept-ready connections (accept side's half handshake
+             * completed) in arrival order. Both lists are guarded by `lock` above.
+             * `srv_accept_error` records a fatal host accept error (a negative PAL
+             * error code, 0 while none happened) so that `pipe_waitforclient()` can
+             * report it instead of waiting for connections that can never arrive.
+             */
+            int srv_accept_error;
+            /*
+             * One-shot record of the latest accepted connection whose handshake
+             * failed and which the sweep destroyed before any claiming call
+             * waited on it (a negative PAL error code, 0 while none is
+             * recorded). A claiming `pipe_waitforclient()` that would otherwise
+             * park consumes the record and returns it, so the failure reaches a
+             * caller instead of evaporating: a rendezvous claimer (the LibOS
+             * pollable-event and pipe setups wait for exactly one connection on
+             * their listener) would otherwise wait forever for a connection
+             * that already came and failed. Drive-only calls never consume it,
+             * and a successful claim discards it (that failure is history once
+             * a later connection is handed out).
+             */
+            int srv_claim_failure;
+            struct pipe_accepted_entry* srv_pending_head;
+            struct pipe_accepted_entry* srv_pending_tail;
+            struct pipe_accepted_entry* srv_accepted_head;
+            struct pipe_accepted_entry* srv_accepted_tail;
         } pipe;
 
         struct {
@@ -178,3 +237,22 @@ typedef struct {
 #define PAL_HANDLE_FD_ERROR     4
 /* Set if a hang-up was seen on this handle. */
 #define PAL_HANDLE_FD_HANG_UP   8
+
+/* Upper bound (in microseconds) on how long a thread waits for a pipe's secure-session
+ * handshake to resolve; see pipe_handshake_wait() in pal_pipes.c. This bound is a backstop,
+ * not the mechanism that makes handshakes resolve: both ends of a pipe drive their handshake
+ * from a helper thread and the wait yields the thread while polling, so a local handshake
+ * resolves in milliseconds. The bound exists only to convert a handshake that still never
+ * resolves (its helper thread never enters or never returns from its attempt) into an error
+ * return instead of an infinite wait. */
+#define PIPE_HANDSHAKE_WAIT_TIMEOUT_US (500ULL * 1000)
+
+/*!
+ * \brief Wait for the pipe's secure-session handshake to resolve.
+ *
+ * Polls `handshake_done`/`handshake_failed`, yielding the thread on every iteration, until
+ * one of them is set or PIPE_HANDSHAKE_WAIT_TIMEOUT_US elapses.
+ *
+ * \returns true if the handshake completed, false if it failed or timed out.
+ */
+bool pipe_handshake_wait(PAL_HANDLE handle);

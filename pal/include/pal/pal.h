@@ -333,7 +333,12 @@ enum pal_create_mode {
 typedef uint32_t pal_stream_options_t; /* bitfield */
 #define PAL_OPTION_EFD_SEMAPHORE   0x1 /*!< specific to `eventfd` syscall */
 #define PAL_OPTION_NONBLOCK        0x2
-#define PAL_OPTION_MASK            0x3
+/* Only meaningful for `PalStreamWaitForClient()`: drive the listening handle's
+ * accept side (accept pending host connections and start their per-connection
+ * setup) without claiming a connection; `*client` is left NULL. Used by the
+ * LibOS accept-driver thread. */
+#define PAL_OPTION_DRIVE_ONLY      0x4
+#define PAL_OPTION_MASK            0x7
 
 /*!
  * \brief Open/create a stream resource specified by `uri`.
@@ -369,6 +374,13 @@ int PalStreamOpen(const char* typed_uri, enum pal_access access, pal_share_flags
  * \param      options  Flags to set on \p client handle.
  *
  * This API is only available for handles that are opened with `pipe.srv:...`.
+ *
+ * With `PAL_OPTION_DRIVE_ONLY` in `options`, no connection is claimed and
+ * `*client` stays NULL: the call only drives the listening handle's accept
+ * side (accepts the host connections currently pending and starts their
+ * per-connection setup, so that a later claiming call can hand them out once
+ * they are accept-ready), then returns 0 if it accepted at least one
+ * connection and `PAL_ERROR_TRYAGAIN` if there was nothing to do.
  */
 int PalStreamWaitForClient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_options_t options);
 

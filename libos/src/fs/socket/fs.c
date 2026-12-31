@@ -4,6 +4,7 @@
  */
 
 #include "api.h"
+#include "libos_accept_driver.h"
 #include "libos_fs.h"
 #include "libos_lock.h"
 #include "libos_socket.h"
@@ -23,6 +24,8 @@ static int close(struct libos_handle* handle) {
     free(handle->info.sock.peek.buf);
     /* No need for atomics - we are releasing the last reference, nothing can access it anymore. */
     if (handle->info.sock.pal_handle) {
+        /* A no-op unless this was a listening socket registered at `bind()`. */
+        libos_accept_driver_unregister(handle->info.sock.pal_handle);
         PalObjectDestroy(handle->info.sock.pal_handle);
     }
     return 0;
@@ -108,6 +111,14 @@ static int setflags(struct libos_handle* handle, unsigned int flags, unsigned in
     if (handle->info.sock.force_nonblocking_users_count) {
         /* Some thread is forcing a nonblocking operation, it will set the correct flags in PAL, we
          * just need to set flags in LibOS. */
+        goto out_set_flags;
+    }
+
+    if (sock->state == SOCK_CONNECTING) {
+        /* The PAL handle's connection attempt is still in flight (its handshake has not
+         * resolved); do not touch it from here. Just save the flags in LibOS - the PAL
+         * keeps the connect-time mode, which the handshake applies when it completes,
+         * and the next `setflags` after completion syncs the PAL as usual. */
         goto out_set_flags;
     }
 
@@ -227,7 +238,12 @@ static int checkin(struct libos_handle* handle) {
 static void post_poll(struct libos_handle* hdl, pal_wait_flags_t* pal_ret_events) {
     assert(hdl->type == TYPE_SOCK);
 
-    if (*pal_ret_events & (PAL_WAIT_READ | PAL_WAIT_WRITE)) {
+    /* The completion check must also run when the wait returned only a terminal
+     * event for the handle (error or hang-up, with no read/write event alongside):
+     * a failed nonblocking connect surfaces exactly like that, and without the
+     * check its failure would never land in `SO_ERROR`. */
+    if (*pal_ret_events & (PAL_WAIT_READ | PAL_WAIT_WRITE | PAL_WAIT_ERROR
+                           | PAL_WAIT_HANG_UP)) {
         bool error_event = !!(*pal_ret_events & (PAL_WAIT_ERROR | PAL_WAIT_HANG_UP));
         check_connect_inprogress_on_poll(hdl, error_event);
     }

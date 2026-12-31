@@ -200,6 +200,12 @@ void maybe_epoll_et_trigger(struct libos_handle* handle, int ret, bool in, bool 
         } else {
             __atomic_store_n(&handle->needs_et_poll_out, true, __ATOMIC_RELEASE);
         }
+        /* An operation that rearms a direction also rearms the error/hang-up
+         * report: the application is actively working the handle, so a persisted
+         * error/hang-up state is presented to it once more. This cannot turn into
+         * a self-sustained report loop, because it is driven by the application's
+         * own operations, never by the wait itself. */
+        __atomic_store_n(&handle->needs_et_poll_errhup, true, __ATOMIC_RELEASE);
 
         interrupt_epolls(handle);
     }
@@ -361,6 +367,7 @@ static int do_epoll_add(struct libos_handle* epoll_handle, struct libos_handle* 
     if (new_item->events & EPOLLET) {
         __atomic_store_n(&handle->needs_et_poll_in, true, __ATOMIC_RELEASE);
         __atomic_store_n(&handle->needs_et_poll_out, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&handle->needs_et_poll_errhup, true, __ATOMIC_RELEASE);
     }
 
     _interrupt_epoll_waiters(epoll);
@@ -399,6 +406,7 @@ static int do_epoll_mod(struct libos_handle* epoll_handle, struct libos_handle* 
             if (item->events & EPOLLET) {
                 __atomic_store_n(&handle->needs_et_poll_in, true, __ATOMIC_RELEASE);
                 __atomic_store_n(&handle->needs_et_poll_out, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&handle->needs_et_poll_errhup, true, __ATOMIC_RELEASE);
             }
 
             _interrupt_epoll_waiters(epoll);
@@ -595,6 +603,19 @@ static int do_epoll_wait(int epfd, struct epoll_event* events, int maxevents, in
                 if (!__atomic_load_n(&item->handle->needs_et_poll_out, __ATOMIC_ACQUIRE)) {
                     pal_events[items_count] &= ~PAL_WAIT_WRITE;
                 }
+                if (!pal_events[items_count] &&
+                        !__atomic_load_n(&item->handle->needs_et_poll_errhup,
+                                         __ATOMIC_ACQUIRE)) {
+                    /* This item can report nothing: both directions are disarmed
+                     * and its error/hang-up state was already delivered. The PAL
+                     * reports that permanent state on every wait, so keeping the
+                     * handle in the wait set would make every wait on this epoll
+                     * instance return immediately forever. Leave the item out
+                     * until an operation on the handle or a control change rearms
+                     * it (both interrupt the waiters, so the set is rebuilt). */
+                    put_epoll_item(item);
+                    continue;
+                }
             }
             pal_ret_events[items_count] = 0;
 
@@ -664,13 +685,24 @@ static int do_epoll_wait(int epfd, struct epoll_event* events, int maxevents, in
             }
 
             uint32_t this_item_events = 0;
-            if (pal_ret_events[i] & PAL_WAIT_ERROR) {
-                this_item_events |= EPOLLERR;
-            }
-            if (pal_ret_events[i] & PAL_WAIT_HANG_UP) {
-                this_item_events |= EPOLLHUP;
-                /* add RDHUP event only if user requested for it to be reported */
-                this_item_events |= items[i]->events & EPOLLRDHUP;
+            if (pal_ret_events[i] & (PAL_WAIT_ERROR | PAL_WAIT_HANG_UP)) {
+                /* Error and hang-up are permanent states of a dead handle, which
+                 * the PAL reports on every wait. For an edge-triggered item they
+                 * are a single edge: deliver them only when not yet delivered for
+                 * the current arming, otherwise every wait would keep returning
+                 * them and could never block. */
+                if (!(items[i]->events & EPOLLET) ||
+                        __atomic_load_n(&items[i]->handle->needs_et_poll_errhup,
+                                        __ATOMIC_ACQUIRE)) {
+                    if (pal_ret_events[i] & PAL_WAIT_ERROR) {
+                        this_item_events |= EPOLLERR;
+                    }
+                    if (pal_ret_events[i] & PAL_WAIT_HANG_UP) {
+                        this_item_events |= EPOLLHUP;
+                        /* add RDHUP event only if user requested for it to be reported */
+                        this_item_events |= items[i]->events & EPOLLRDHUP;
+                    }
+                }
             }
             if (pal_ret_events[i] & PAL_WAIT_READ) {
                 this_item_events |= items[i]->events & (EPOLLIN | EPOLLRDNORM);
@@ -694,6 +726,10 @@ static int do_epoll_wait(int epfd, struct epoll_event* events, int maxevents, in
                 }
                 if (this_item_events & (EPOLLOUT | EPOLLWRNORM)) {
                     __atomic_store_n(&items[i]->handle->needs_et_poll_out, false, __ATOMIC_RELEASE);
+                }
+                if (this_item_events & (EPOLLERR | EPOLLHUP)) {
+                    __atomic_store_n(&items[i]->handle->needs_et_poll_errhup, false,
+                                     __ATOMIC_RELEASE);
                 }
             }
 

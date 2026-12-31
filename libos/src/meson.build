@@ -57,6 +57,7 @@ libos_sources = files(
     'ipc/libos_ipc_sync.c',
     'ipc/libos_ipc_vmid.c',
     'ipc/libos_ipc_worker.c',
+    'libos_accept_driver.c',
     'libos_async.c',
     'libos_call.c',
     'libos_checkpoint.c',
