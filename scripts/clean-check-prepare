@@ -11,3 +11,7 @@ fi
 
 rm -rf "$clean_dir"
 cp -a "$top_dir" "$clean_dir"
+
+# Git cannot track FIFOs, and `git clean` does not remove them, so any FIFO here is a leftover
+# from a previous run in a reused workspace (e.g. CI). Drop them from the snapshot.
+find "$clean_dir" -type p -print -delete

@@ -2,6 +2,7 @@
 
 set -e
 
+trap 'rm -f tmp/shell_fifo' EXIT
 rm -f tmp/shell_fifo
 mkfifo tmp/shell_fifo
 
