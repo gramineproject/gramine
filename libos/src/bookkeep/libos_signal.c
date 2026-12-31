@@ -15,6 +15,7 @@
 #include "libos_handle.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
+#include "libos_page_cache.h"
 #include "libos_signal.h"
 #include "libos_thread.h"
 #include "libos_types.h"
@@ -369,6 +370,13 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
                 info.si_signo = SIGSEGV;
                 info.si_code = SEGV_ACCERR;
             }
+        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
+                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
+            /* Cache-managed mappings keep their full valid length, so the EOF check
+             * above cannot fire for them; the cache knows the file's current size.
+             * A fault on a page beyond it is SIGBUS, like on Linux. */
+            info.si_signo = SIGBUS;
+            info.si_code = BUS_ADRERR;
         } else {
             info.si_signo = SIGSEGV;
             info.si_code = SEGV_ACCERR;

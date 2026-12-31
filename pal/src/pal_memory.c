@@ -61,6 +61,8 @@ int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {
 static int (*g_mem_bkeep_alloc_upcall)(size_t size, uintptr_t* out_addr) = NULL;
 static int (*g_mem_bkeep_free_upcall)(uintptr_t addr, size_t size) = NULL;
 int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_prot_flags) = NULL;
+int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr, uintptr_t fill_addr,
+                                         bool page_was_present) = NULL;
 
 static bool g_initial_mem_disabled = false;
 static uintptr_t g_last_alloc_addr = UINTPTR_MAX;
@@ -77,6 +79,14 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
     g_mem_bkeep_alloc_upcall = alloc;
     g_mem_bkeep_free_upcall = free;
     g_mem_bkeep_get_vma_info_upcall = get_vma_info;
+}
+
+void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fill_addr,
+                                                    bool page_was_present)) {
+    if (!FIRST_TIME()) {
+        BUG();
+    }
+    g_mem_bkeep_fill_lazy_page_upcall = fill_lazy_page;
 }
 
 static void insert_range_at(size_t idx, uintptr_t addr, size_t size, pal_prot_flags_t prot,

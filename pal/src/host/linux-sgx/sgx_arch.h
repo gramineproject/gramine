@@ -422,6 +422,10 @@ static inline int enclu(uint32_t eax, uint64_t rbx, uint64_t rcx, uint64_t rdx) 
 #define EMODPE      6
 #define EACCEPTCOPY 7
 
+/* SGX error code (Intel SDM vol. 3): the page's state does not permit the
+ * requested operation on it. */
+#define SGX_PAGE_NOT_MODIFIABLE 0x4000
+
 #define SGX_LAUNCH_KEY         0
 #define SGX_PROVISION_KEY      1
 #define SGX_PROVISION_SEAL_KEY 2
