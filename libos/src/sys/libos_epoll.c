@@ -270,6 +270,8 @@ long libos_syscall_epoll_create1(int flags) {
 
     handle->type = TYPE_EPOLL;
     handle->fs = &epoll_builtin_fs;
+    handle->flags    = O_RDWR;
+    handle->acc_mode = MAY_READ | MAY_WRITE;
 
     struct libos_epoll_handle* epoll = &handle->info.epoll;
     INIT_LISTP(&epoll->waiters);

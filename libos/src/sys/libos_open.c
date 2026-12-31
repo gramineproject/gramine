@@ -23,17 +23,17 @@
 #include "stat.h"
 
 ssize_t do_handle_read(struct libos_handle* hdl, void* buf, size_t count) {
-    if (!(hdl->acc_mode & MAY_READ))
+    if (hdl->type == TYPE_PATH || !(hdl->acc_mode & MAY_READ))
         return -EBADF;
 
     struct libos_fs* fs = hdl->fs;
     assert(fs && fs->fs_ops);
 
-    if (!fs->fs_ops->read)
-        return -EBADF;
-
     if (hdl->is_dir)
         return -EISDIR;
+
+    if (!fs->fs_ops->read)
+        return -EINVAL;
 
     maybe_lock_pos_handle(hdl);
     ssize_t ret = fs->fs_ops->read(hdl, buf, count, &hdl->pos);
@@ -58,17 +58,17 @@ long libos_syscall_read(int fd, void* buf, size_t count) {
 }
 
 ssize_t do_handle_write(struct libos_handle* hdl, const void* buf, size_t count) {
-    if (!(hdl->acc_mode & MAY_WRITE))
+    if (hdl->type == TYPE_PATH || !(hdl->acc_mode & MAY_WRITE))
         return -EBADF;
 
     struct libos_fs* fs = hdl->fs;
     assert(fs && fs->fs_ops);
 
-    if (!fs->fs_ops->write)
-        return -EBADF;
-
     if (hdl->is_dir)
         return -EISDIR;
+
+    if (!fs->fs_ops->write)
+        return -EINVAL;
 
     maybe_lock_pos_handle(hdl);
     ssize_t ret = fs->fs_ops->write(hdl, buf, count, &hdl->pos);

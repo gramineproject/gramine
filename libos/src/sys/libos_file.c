@@ -505,6 +505,11 @@ long libos_syscall_sendfile(int out_fd, int in_fd, off_t* offset, size_t count) 
         maybe_unlock_pos_handle(in_hdl);
     }
 
+    if (!in_hdl->fs->fs_ops->read || !out_hdl->fs->fs_ops->write) {
+        ret = -EINVAL;
+        goto out;
+    }
+
     while (copied_to_out < count) {
         size_t to_copy = count - copied_to_out > BUF_SIZE ? BUF_SIZE : count - copied_to_out;
 

@@ -65,6 +65,7 @@ manifests = [
   "hostname",
   "hostname_extra_runtime_conf",
   "init_fail",
+  "io_access",
   "itimer",
   "keys",
   "kill_all",
