@@ -2180,6 +2180,75 @@ out:
     return retval;
 }
 
+/* Sanity bound on the page list size: 16 bytes per 4KB page means even a 16GB set of
+ * trusted files needs only 64MB of list; anything beyond this is a corrupt host answer. */
+#define MAX_PAGE_LIST_SIZE (1024 * 1024 * 1024)
+
+int ocall_load_page_list(char** data, size_t* data_len) {
+    int retval;
+    struct ocall_load_page_list* ocall_args;
+    char* buf = NULL;
+
+    void* old_ustack = sgx_prepare_ustack();
+    ocall_args = sgx_alloc_on_ustack_aligned(sizeof(*ocall_args), alignof(*ocall_args));
+    if (!ocall_args) {
+        retval = -ENOMEM;
+        goto out;
+    }
+
+    ocall_args->data     = NULL;
+    ocall_args->data_len = 0;
+
+    do {
+        retval = sgx_exitless_ocall(OCALL_LOAD_PAGE_LIST, ocall_args);
+    } while (retval == -EINTR);
+
+    if (retval >= 0) {
+        struct ocall_load_page_list copied;
+        if (!sgx_copy_to_enclave(&copied, sizeof(copied), ocall_args, sizeof(*ocall_args))) {
+            retval = -EACCES;
+            goto out;
+        }
+
+        if (copied.data) {
+            size_t len = copied.data_len;
+            if (len == 0 || len > MAX_PAGE_LIST_SIZE || len % 16 != 0) {
+                /* the list is a concatenation of 16-byte per-page hashes */
+                retval = -EACCES;
+                goto out;
+            }
+
+            buf = malloc(len);
+            if (!buf) {
+                retval = -ENOMEM;
+                goto out;
+            }
+
+            if (!sgx_copy_to_enclave(buf, len, copied.data, len)) {
+                retval = -EACCES;
+                goto out;
+            }
+
+            retval = ocall_munmap_untrusted(copied.data, ALLOC_ALIGN_UP(len));
+            if (retval < 0) {
+                goto out;
+            }
+
+            *data     = buf;
+            *data_len = len;
+        } else {
+            retval = -EACCES;
+            goto out;
+        }
+    }
+
+out:
+    if (retval < 0)
+        free(buf);
+    sgx_reset_ustack(old_ustack);
+    return retval;
+}
+
 int ocall_get_qe_targetinfo(sgx_target_info_t* qe_targetinfo) {
     int retval;
     struct ocall_get_qe_targetinfo* ocall_qe_ti_args;
