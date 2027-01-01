@@ -25,9 +25,13 @@
 #include "crypto.h"
 #include "hex.h"
 #include "libos_fs.h"
+#include "libos_internal.h"
+#include "libos_trusted_pages.h"
 #include "list.h"
+#include "pal.h"
 #include "path_utils.h"
 #include "toml.h"
+#include "toml_utils.h"
 
 /* FIXME: current size is 16KB, but maybe there's a better size for perf/mem trade-off? */
 #define TRUSTED_CHUNK_SIZE (PAGE_SIZE * 4UL)
@@ -37,9 +41,49 @@ DEFINE_LIST(trusted_file);
 struct trusted_file {
     LIST_TYPE(trusted_file) list;
     struct trusted_file_hash file_hash;      /* hash over file, retrieved from the manifest */
+    /* Segment of the one merged page list (see below), located by the `page_offset`
+     * and `page_count` keys of the manifest entry: this file's per-page hashes are
+     * the `page_count` consecutive entries of the resident list starting at entry
+     * `page_offset`. Only meaningful when `has_page_segment` is set. */
+    bool has_page_segment;
+    uint64_t page_offset;
+    size_t page_count;
     size_t path_len;
     char path[]; /* must be NULL-terminated */
 };
+
+/*
+ * The one merged page list for all trusted files: the signer's per-page hashes
+ * (16 bytes per 4KB page, first 128 bits of the page's SHA-256) for every trusted
+ * file, concatenated in manifest order into one binary table. The PAL loads the
+ * table from the `<app>.pagelist` file at startup and hands it over in
+ * `g_pal_public_state`; `init_trusted_files` verifies it in full, once, against
+ * the root hash anchored in the manifest (`sgx.page_list_sha256`), and it stays
+ * resident for the process's whole lifetime, never re-read and never recomputed.
+ * The base is available from PAL initialization on (in particular, already during
+ * checkpoint restore in a child process); the entry count is valid once
+ * `init_trusted_files` has verified the table.
+ */
+static size_t g_page_list_count = 0;
+static bool g_page_list_root_present = false;
+
+const struct trusted_chunk_hash* trusted_page_list_base(void) {
+    return (const struct trusted_chunk_hash*)g_pal_public_state->trusted_page_list;
+}
+
+bool trusted_file_has_page_list(struct trusted_file* tf) {
+    return tf->has_page_segment;
+}
+
+const struct trusted_chunk_hash* trusted_file_page_hashes(struct trusted_file* tf,
+                                                          size_t* out_count) {
+    *out_count = tf->page_count;
+    return trusted_page_list_base() + tf->page_offset;
+}
+
+uint64_t trusted_file_page_offset(struct trusted_file* tf) {
+    return tf->page_offset;
+}
 
 /* initialized once at startup and read-only afterwards, so doesn't require locking */
 DEFINE_LISTP(trusted_file);
@@ -53,7 +97,7 @@ static int read_file_exact(PAL_HANDLE handle, void* buffer, uint64_t offset, siz
         size_t count = remaining;
         int ret = PalStreamRead(handle, offset + buffer_offset, &count, buffer + buffer_offset);
         if (ret < 0) {
-            if (ret == -PAL_ERROR_INTERRUPTED || ret == -PAL_ERROR_TRYAGAIN) {
+            if (ret == PAL_ERROR_INTERRUPTED || ret == PAL_ERROR_TRYAGAIN) {
                 continue;
             }
             return pal_to_unix_errno(ret);
@@ -291,7 +335,98 @@ out:
     return ret;
 }
 
-static int register_trusted_file(const char* path, const char* hash_str) {
+/*
+ * Per-page variant of read_and_verify_trusted_file(), used for trusted files whose
+ * manifest entry carries a page list: the verification unit is one file page
+ * (PAGE_SIZE) and the reference hashes are the signer's list, so no hash table is
+ * built at runtime and nothing is pre-read. A page that does not verify fails the
+ * read with -EPERM and no bytes from that page are delivered.
+ */
+int read_and_verify_trusted_file_pages(PAL_HANDLE handle, uint64_t offset, size_t count,
+                                       uint8_t* buf, size_t file_size,
+                                       struct trusted_chunk_hash* page_hashes) {
+    int ret;
+
+    if (offset >= file_size)
+        return 0;
+
+    uint64_t end = MIN(offset + count, file_size);
+    uint64_t aligned_offset = ALIGN_DOWN(offset, PAGE_SIZE);
+
+    uint8_t* tmp_page = malloc(PAGE_SIZE);
+    if (!tmp_page)
+        return -ENOMEM;
+
+    uint8_t* buf_pos = buf;
+    uint64_t page_offset = aligned_offset;
+    struct trusted_chunk_hash* page_hashes_item = page_hashes + aligned_offset / PAGE_SIZE;
+    for (; page_offset < end; page_offset += PAGE_SIZE) {
+        size_t page_size  = MIN(file_size - page_offset, PAGE_SIZE);
+        uint64_t page_end = page_offset + page_size;
+
+        LIB_SHA256_CONTEXT page_sha;
+        ret = lib_SHA256Init(&page_sha);
+        if (ret < 0) {
+            ret = pal_to_unix_errno(ret);
+            goto out;
+        }
+
+        if (page_offset >= offset && page_end <= end) {
+            /* the whole page resides in the requested region: read directly into
+             * buf and hash in place */
+            ret = read_file_exact(handle, buf_pos, page_offset, page_size);
+            if (ret < 0)
+                goto out;
+            ret = lib_SHA256Update(&page_sha, buf_pos, page_size);
+            if (ret < 0) {
+                ret = pal_to_unix_errno(ret);
+                goto out;
+            }
+            buf_pos += page_size;
+        } else {
+            /* the page only partially overlaps the requested region: read it into
+             * a scratch buffer, verify, and copy out only the needed part */
+            ret = read_file_exact(handle, tmp_page, page_offset, page_size);
+            if (ret < 0)
+                goto out;
+            ret = lib_SHA256Update(&page_sha, tmp_page, page_size);
+            if (ret < 0) {
+                ret = pal_to_unix_errno(ret);
+                goto out;
+            }
+
+            uint64_t copy_start = MAX(page_offset, offset);
+            uint64_t copy_end   = MIN(page_offset + page_size, end);
+            assert(copy_end > copy_start);
+
+            memcpy(buf_pos, tmp_page + copy_start - page_offset, copy_end - copy_start);
+            buf_pos += copy_end - copy_start;
+        }
+
+        struct trusted_chunk_hash page_hash[2]; /* each page hash is 128 bits in size */
+        static_assert(sizeof(page_hash) * 8 == 256, "");
+        ret = lib_SHA256Final(&page_sha, (uint8_t*)&page_hash[0]);
+        if (ret < 0) {
+            ret = pal_to_unix_errno(ret);
+            goto out;
+        }
+
+        if (memcmp(page_hashes_item, &page_hash[0], sizeof(*page_hashes_item))) {
+            ret = -EPERM;
+            goto out;
+        }
+
+        page_hashes_item++;
+    }
+
+    ret = 0;
+out:
+    free(tmp_page);
+    return ret;
+}
+
+static int register_trusted_file(const char* path, const char* hash_str, bool has_page_segment,
+                                 uint64_t page_offset, size_t page_count) {
     if (strlen(hash_str) != sizeof(struct trusted_file_hash) * 2) {
         log_error("Hash (%s) of a trusted file %s is not a SHA256 hash", hash_str, path);
         return -EINVAL;
@@ -310,6 +445,20 @@ static int register_trusted_file(const char* path, const char* hash_str) {
         return -EINVAL;
     }
 
+    if (has_page_segment) {
+        if (!g_page_list_root_present) {
+            log_error("Trusted file %s carries a page list segment, but the manifest has no "
+                      "page list root hash", path);
+            return -EINVAL;
+        }
+        if (trusted_pagelist_supported() && page_offset + page_count > g_page_list_count) {
+            log_error("Page list segment of trusted file %s (offset %lu, count %zu) exceeds "
+                      "the page list (%zu entries)", path, page_offset, page_count,
+                      g_page_list_count);
+            return -EINVAL;
+        }
+    }
+
     struct trusted_file* new = malloc(sizeof(*new) + path_len + 1);
     if (!new)
         return -ENOMEM;
@@ -318,12 +467,16 @@ static int register_trusted_file(const char* path, const char* hash_str) {
     new->path_len = path_len;
     memcpy(new->path, path, path_len + 1);
     memcpy(&new->file_hash, &file_hash, sizeof(file_hash));
+    new->has_page_segment = has_page_segment;
+    new->page_offset = page_offset;
+    new->page_count = page_count;
 
     LISTP_ADD_TAIL(new, &g_trusted_file_list, list);
     return 0;
 }
 
-static int init_one_trusted_file(toml_raw_t toml_trusted_uri_raw,
+static int init_one_trusted_file(toml_table_t* toml_trusted_file,
+                                 toml_raw_t toml_trusted_uri_raw,
                                  toml_raw_t toml_trusted_sha256_raw, size_t idx) {
     int ret;
 
@@ -350,6 +503,31 @@ static int init_one_trusted_file(toml_raw_t toml_trusted_uri_raw,
         goto out;
     }
 
+    /* the `page_offset` and `page_count` keys are optional, but must appear together */
+    int64_t page_offset = -1;
+    int64_t page_count = -1;
+    ret = toml_int_in(toml_trusted_file, "page_offset", /*defaultval=*/-1, &page_offset);
+    if (ret < 0) {
+        log_error("Invalid trusted file in manifest at index %ld ('page_offset' is not an "
+                  "integer)", idx);
+        ret = -EINVAL;
+        goto out;
+    }
+    ret = toml_int_in(toml_trusted_file, "page_count", /*defaultval=*/-1, &page_count);
+    if (ret < 0) {
+        log_error("Invalid trusted file in manifest at index %ld ('page_count' is not an "
+                  "integer)", idx);
+        ret = -EINVAL;
+        goto out;
+    }
+    bool has_page_segment = page_offset >= 0 || page_count >= 0;
+    if (has_page_segment && (page_offset < 0 || page_count < 0)) {
+        log_error("Invalid trusted file in manifest at index %ld ('page_offset' and "
+                  "'page_count' must appear together)", idx);
+        ret = -EINVAL;
+        goto out;
+    }
+
     if (!strstartswith(toml_trusted_uri_str, URI_PREFIX_FILE)) {
         log_error("Invalid URI [%s]: Trusted files must start with '" URI_PREFIX_FILE "'",
                   toml_trusted_uri_str);
@@ -372,7 +550,8 @@ static int init_one_trusted_file(toml_raw_t toml_trusted_uri_raw,
         goto out;
     }
 
-    ret = register_trusted_file(norm_trusted_path, toml_trusted_sha256_str);
+    ret = register_trusted_file(norm_trusted_path, toml_trusted_sha256_str, has_page_segment,
+                                (uint64_t)page_offset, (size_t)page_count);
     if (ret < 0) {
         log_error("Trusted file registration (%s) failed", toml_trusted_uri_str);
         goto out;
@@ -386,6 +565,76 @@ out:
     return ret;
 }
 
+/*
+ * Verify the merged page list handed over by the PAL against the root hash anchored
+ * in the manifest (`sgx.page_list_sha256`), once, in full, before any entry is
+ * registered. Without a root hash there is no list (manifests signed before this
+ * mechanism existed); entries carrying page list segments are then refused by
+ * `register_trusted_file`. With the capability gate off, the list is never consulted
+ * (files take the pristine paths), so its presence is not required either.
+ */
+static int init_page_list(toml_table_t* manifest_sgx) {
+    int ret;
+
+    char* root_str = NULL;
+    ret = toml_string_in(manifest_sgx, "page_list_sha256", &root_str);
+    if (ret < 0) {
+        log_error("Cannot parse 'sgx.page_list_sha256'");
+        return ret;
+    }
+    if (!root_str)
+        return 0;
+
+    g_page_list_root_present = true;
+
+    if (!trusted_pagelist_supported()) {
+        /* The mechanism is inactive on this PAL; the list is never consulted. */
+        free(root_str);
+        return 0;
+    }
+
+    if (strlen(root_str) != sizeof(struct trusted_file_hash) * 2) {
+        log_error("Page list root hash (%s) is not a SHA256 hash", root_str);
+        free(root_str);
+        return -EINVAL;
+    }
+
+    struct trusted_file_hash root_hash;
+    if (!hex2bytes(root_str, strlen(root_str), root_hash.bytes, sizeof(root_hash.bytes))) {
+        log_error("Could not parse page list root hash");
+        free(root_str);
+        return -EINVAL;
+    }
+    free(root_str);
+
+    const uint8_t* list = (const uint8_t*)g_pal_public_state->trusted_page_list;
+    uint64_t list_size = g_pal_public_state->trusted_page_list_size;
+    if (!list || list_size == 0 || list_size % sizeof(struct trusted_chunk_hash) != 0) {
+        log_error("Manifest anchors a page list, but the PAL did not provide a valid one");
+        return -EINVAL;
+    }
+
+    LIB_SHA256_CONTEXT sha;
+    ret = lib_SHA256Init(&sha);
+    if (ret < 0)
+        return pal_to_unix_errno(ret);
+    ret = lib_SHA256Update(&sha, list, list_size);
+    if (ret < 0)
+        return pal_to_unix_errno(ret);
+    struct trusted_file_hash digest;
+    ret = lib_SHA256Final(&sha, digest.bytes);
+    if (ret < 0)
+        return pal_to_unix_errno(ret);
+
+    if (memcmp(&digest, &root_hash, sizeof(root_hash))) {
+        log_error("Page list does not match the root hash in the manifest");
+        return -EPERM;
+    }
+
+    g_page_list_count = list_size / sizeof(struct trusted_chunk_hash);
+    return 0;
+}
+
 int init_trusted_files(void) {
     int ret;
 
@@ -397,6 +646,10 @@ int init_trusted_files(void) {
     toml_array_t* toml_trusted_files = toml_array_in(manifest_sgx, "trusted_files");
     if (!toml_trusted_files)
         return 0;
+
+    ret = init_page_list(manifest_sgx);
+    if (ret < 0)
+        return ret;
 
     ssize_t toml_trusted_files_cnt = toml_array_nelem(toml_trusted_files);
     assert(toml_trusted_files_cnt >= 0);
@@ -421,7 +674,8 @@ int init_trusted_files(void) {
             return -EINVAL;
         }
 
-        ret = init_one_trusted_file(toml_trusted_uri_raw, toml_trusted_sha256_raw, i);
+        ret = init_one_trusted_file(toml_trusted_file, toml_trusted_uri_raw,
+                                    toml_trusted_sha256_raw, i);
         if (ret < 0)
             return ret;
     }

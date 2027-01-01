@@ -717,6 +717,11 @@ static long sgx_ocall_get_quote(void* args) {
                           &ocall_quote_args->quote_len);
 }
 
+static long sgx_ocall_load_page_list(void* args) {
+    struct ocall_load_page_list* ocall_args = args;
+    return retrieve_page_list(&ocall_args->data, &ocall_args->data_len);
+}
+
 static long sgx_ocall_get_qe_targetinfo(void* args) {
     struct ocall_get_qe_targetinfo* ocall_qe_ti_args = args;
     return init_quoting_enclave_targetinfo(&ocall_qe_ti_args->qe_targetinfo);
@@ -788,6 +793,7 @@ sgx_ocall_fn_t ocall_table[OCALL_NR] = {
     [OCALL_EDMM_MODIFY_PAGES_TYPE]   = sgx_ocall_edmm_modify_pages_type,
     [OCALL_EDMM_REMOVE_PAGES]        = sgx_ocall_edmm_remove_pages,
     [OCALL_EDMM_RESTRICT_PAGES_PERM] = sgx_ocall_edmm_restrict_pages_perm,
+    [OCALL_LOAD_PAGE_LIST]           = sgx_ocall_load_page_list,
 };
 
 static int rpc_thread_loop(void* arg) {

@@ -100,6 +100,8 @@ int init_quoting_enclave_targetinfo(sgx_target_info_t* qe_targetinfo);
  */
 int retrieve_quote(const sgx_report_t* report, char** quote, size_t* quote_len);
 
+int retrieve_page_list(char** data, size_t* data_len);
+
 int init_enclave(sgx_arch_secs_t* secs, sgx_sigstruct_t* sigstruct);
 
 int sgx_ecall(long ecall_no, void* ms);

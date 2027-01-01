@@ -251,6 +251,7 @@ static int execute_loadcmd(const struct loadcmd* c, elf_addr_t base_diff,
     int ret;
     int map_flags = MAP_FIXED | MAP_PRIVATE;
     pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(c->prot, map_flags);
+    bool tail_zeroed_by_fill = false;
 
     /* Map the part that should be loaded from file, rounded up to page size. */
     if (c->start < c->map_end) {
@@ -276,11 +277,18 @@ static int execute_loadcmd(const struct loadcmd* c, elf_addr_t base_diff,
                       map_size, valid_size);
             return -EACCES;
         }
+
+        /* A trusted-page mapping is not committed before its first access, so the
+         * zero-fill below cannot run on it (its pages cannot be written yet, and a
+         * protection change does not commit them). Record the data end instead:
+         * the fill zeroes the tail of the data-end page after verifying it. */
+        tail_zeroed_by_fill =
+            bkeep_vma_set_trusted_data_end(map_start, c->data_end + base_diff) == 0;
     }
 
     /* Zero out the extra data at the end of mapped area. If necessary, temporarily remap the last
      * page as writable. */
-    if (c->data_end < c->map_end) {
+    if (c->data_end < c->map_end && !tail_zeroed_by_fill) {
         void* zero_start = (void*)(c->data_end + base_diff);
         size_t zero_size = c->map_end - c->data_end;
         void* last_page_start = ALLOC_ALIGN_DOWN_PTR(zero_start);
