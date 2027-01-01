@@ -132,6 +132,7 @@ int lookup_vma(void* addr, struct libos_vma_info* vma_info);
 /* Returns true if the whole range [`addr`, `addr` + `length`) is mapped as user memory and allows
  * for `prot` type of access. */
 bool is_in_adjacent_user_vmas(const void* addr, size_t length, int prot);
+bool is_in_adjacent_user_vmas_full_range(const void* addr, size_t length, int prot);
 
 /*
  * Dumps all non-internal and mapped VMAs.
@@ -157,9 +158,12 @@ int msync_range(uintptr_t begin, uintptr_t end);
 int msync_handle(struct libos_handle* hdl);
 
 /* Refresh page protections and optionally reload file contents of file mappings of `hdl`. Reloading
- * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings. */
+ * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings.
+ * The reload covers only the file range [`reload_begin`, `reload_end`) (the range the
+ * triggering write changed); the range is ignored when `reload_file_contents` is false. */
 void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
-                              bool reload_file_contents);
+                              bool reload_file_contents, uint64_t reload_begin,
+                              uint64_t reload_end);
 
 void debug_print_all_vmas(void);
 

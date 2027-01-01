@@ -270,6 +270,7 @@ int generic_truncate(struct libos_handle* hdl, file_off_t size) {
     hdl->inode->size = size;
     unlock(&hdl->inode->lock);
 
-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
+    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
+                             /*reload_end=*/0);
     return 0;
 }
