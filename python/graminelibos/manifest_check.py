@@ -56,6 +56,7 @@ GramineManifestSchema = Schema({
     Required('libos'): {
         Required('entrypoint'): str,
         'check_invalid_pointers': bool,
+        'page_cache_pages': int,
     },
 
     Required('loader'): {
