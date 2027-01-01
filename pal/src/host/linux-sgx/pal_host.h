@@ -256,3 +256,13 @@ typedef struct {
  * \returns true if the handshake completed, false if it failed or timed out.
  */
 bool pipe_handshake_wait(PAL_HANDLE handle);
+
+/*!
+ * \brief Number of decrypted application bytes already buffered for a pipe.
+ *
+ * A secure pipe's host fd can be drained while application bytes remain in
+ * the TLS record buffer. Stream waits must report those bytes as readable;
+ * otherwise a poll following a short read sleeps even though data is already
+ * inside the enclave.
+ */
+size_t pipe_bytes_avail(PAL_HANDLE handle);

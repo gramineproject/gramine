@@ -14,8 +14,10 @@
 #include "libos_checkpoint.h"
 #include "libos_handle.h"
 #include "libos_internal.h"
+#include "libos_inproc.h"
 #include "libos_lock.h"
 #include "libos_page_cache.h"
+#include "libos_process.h"
 #include "libos_trusted_pages.h"
 #include "libos_signal.h"
 #include "libos_thread.h"
@@ -109,15 +111,21 @@ static const SIGHANDLER_T default_sighandler[SIGS_CNT] = {
 };
 
 
-static struct libos_signal_queue g_process_signal_queue = {0};
-/* This lock should always be taken after thread lock (if both are needed). */
-static struct libos_lock g_process_signal_queue_lock;
 /*
- * This is just an optimization, not to have to check the queue for pending signals. This field can
- * be read atomically without any locks, to get approximate value, but to get exact you need to take
- * appropriate lock. Every store should be both atomic and behind a lock.
+ * The process-wide signal queue, its lock and the pending-signals counter live in the
+ * process object (patch 0005); the historical names below denote the *current* process's
+ * instances. Code that appends to another process's queue uses
+ * `append_process_signal_to()`.
+ *
+ * The counter is just an optimization, not to have to check the queue for pending
+ * signals. It can be read atomically without any locks, to get approximate value, but
+ * to get exact you need to take appropriate lock. Every store should be both atomic and
+ * behind a lock.
+ * The queue lock should always be taken after thread lock (if both are needed).
  */
-static uint64_t g_process_pending_signals_cnt = 0;
+#define g_process_signal_queue        (get_cur_process()->signal_queue)
+#define g_process_signal_queue_lock   (get_cur_process()->signal_queue_lock)
+#define g_process_pending_signals_cnt (get_cur_process()->pending_signals_cnt)
 
 /*
  * If host signal injection is enabled, this stores the injected signal. Note that we currently
@@ -239,14 +247,46 @@ static bool append_thread_signal(struct libos_thread* thread, struct libos_signa
     return ret;
 }
 
-static bool append_process_signal(struct libos_signal** signal) {
-    lock(&g_process_signal_queue_lock);
-    bool ret = queue_append_signal(&g_process_signal_queue, signal);
+static bool append_process_signal_to_queue(struct libos_process* proc,
+                                           struct libos_signal** signal) {
+    lock(&proc->signal_queue_lock);
+    bool ret = queue_append_signal(&proc->signal_queue, signal);
     if (ret) {
-        (void)__atomic_add_fetch(&g_process_pending_signals_cnt, 1, __ATOMIC_RELEASE);
+        (void)__atomic_add_fetch(&proc->pending_signals_cnt, 1, __ATOMIC_RELEASE);
     }
-    unlock(&g_process_signal_queue_lock);
+    unlock(&proc->signal_queue_lock);
     return ret;
+}
+
+static bool append_process_signal(struct libos_signal** signal) {
+    return append_process_signal_to_queue(get_cur_process(), signal);
+}
+
+int append_process_signal_to(struct libos_process* proc, siginfo_t* info) {
+    assert(info);
+    if (!info->si_signo) {
+        /* `kill(pid, 0)`: existence check only, nothing is queued. */
+        return 0;
+    }
+
+    /* For a real-time signal we save a pointer to a signal object, so we need to allocate
+     * it here. If this is a standard signal, this will be freed at return from this
+     * function. */
+    struct libos_signal* signal = malloc(sizeof(*signal));
+    if (!signal) {
+        return -ENOMEM;
+    }
+
+    signal->siginfo = *info;
+
+    if (!append_process_signal_to_queue(proc, &signal)) {
+        /* Same convention as `append_signal`: a full queue drops the signal but does
+         * not report an error. */
+        log_debug("Signal %d queue of process %u is full, dropping incoming signal",
+                  info->si_signo, proc->pid);
+    }
+    free(signal);
+    return 0;
 }
 
 static bool pop_standard_signal(struct libos_signal* queue_slot, struct libos_signal* signal) {
@@ -322,10 +362,24 @@ static noreturn void internal_fault(const char* errstr, uintptr_t addr, PAL_CONT
     PalProcessExit(1);
 }
 
+/* Patch 0005: an exception upcall is an entry from user code (or from a
+ * LibOS fault) into the LibOS, so it opens the frame pool's protection
+ * key on entry; before it returns, `inproc_pkru_resume_context` sets
+ * the key for the context about to be resumed: enabled for a LibOS
+ * context, disabled for a user context (see `g_inproc_pool_pkey` in
+ * libos_inproc.h). Both are no-ops while the pool is untagged. */
+static void inproc_pkru_resume_context(PAL_CONTEXT* context) {
+    if (context_is_libos(context))
+        inproc_pkru_enter_libos();
+    else
+        inproc_pkru_enter_user();
+}
+
 static void arithmetic_error_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context) {
     __UNUSED(is_in_pal);
     assert(!is_in_pal);
     assert(context);
+    inproc_pkru_enter_libos();
 
     if (is_internal(get_cur_thread()) || context_is_libos(context)) {
         internal_fault("Internal arithmetic fault", addr, context);
@@ -338,6 +392,7 @@ static void arithmetic_error_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT*
         };
         force_signal(&info);
         handle_signal(context);
+        inproc_pkru_resume_context(context);
     }
 }
 
@@ -345,11 +400,36 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
     __UNUSED(is_in_pal);
     assert(!is_in_pal);
     assert(context);
+    inproc_pkru_enter_libos();
 
     if (is_internal(get_cur_thread()) || context_is_libos(context)) {
+        /* Patch 0005 (bug 27, residual class): syscalls copy user buffers
+         * in LibOS context, and a page the active process may legally hand
+         * over can be unmaterialized in the window right after a switch-in
+         * (a never-touched anonymous page, a shared frame, a file page).
+         * Such a fault is a user-buffer access on the active process's
+         * behalf, not an internal error: give the frame layer the chance
+         * to materialize the page first. It resolves only pages of the
+         * current process's own managed VMAs and declines everything else,
+         * so a genuine internal fault keeps the stock verdict below.
+         * Internal threads do not serve a process's user memory and keep
+         * the stock path. */
+        if (!is_internal(get_cur_thread())) {
+            if (inproc_handle_memfault(addr, context->err)) {
+                inproc_pkru_resume_context(context);
+                return;
+            }
+        }
         internal_fault("Internal memory fault", addr, context);
     }
 
+    if (inproc_handle_memfault(addr, context->err)) {
+        /* The frame layer resolved the fault (a copy-on-write break or a
+         * first-touch materialization, patch 0005): re-execute the faulting
+         * instruction. */
+        inproc_pkru_resume_context(context);
+        return;
+    }
     log_debug("memory fault at 0x%08lx (IP = 0x%08lx)", addr, pal_context_get_ip(context));
 
     siginfo_t info = {
@@ -405,6 +485,7 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
 
     force_signal(&info);
     handle_signal(context);
+    inproc_pkru_resume_context(context);
 }
 
 /*
@@ -484,6 +565,7 @@ static void illegal_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context)
     __UNUSED(is_in_pal);
     assert(!is_in_pal);
     assert(context);
+    inproc_pkru_enter_libos();
 
     struct libos_vma_info vma_info = {.file = NULL};
     if (is_internal(get_cur_thread()) || context_is_libos(context)
@@ -508,6 +590,7 @@ static void illegal_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context)
         handle_signal(context);
     }
     /* else syscall was emulated. */
+    inproc_pkru_resume_context(context);
 }
 
 static void quit_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context) {
@@ -525,24 +608,39 @@ static void quit_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context) {
         return;
     }
 
+    /* Past the bails above this upcall does LibOS work: open the frame
+     * pool's protection key (patch 0005). The early return below resumes
+     * only LibOS-flavoured contexts, which the enabled state matches;
+     * the delivery path restores by context at its end. */
+    inproc_pkru_enter_libos();
+
     /* "quit" signal may occur during LibOS thread initialization (at which point `cur == NULL`) */
     struct libos_thread* cur = get_cur_thread();
     if (!cur || is_internal(cur) || context_is_libos(context) || is_in_pal) {
         return;
     }
     handle_signal(context);
+    inproc_pkru_resume_context(context);
 }
 
 static void interrupted_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context) {
     __UNUSED(addr);
+    inproc_pkru_enter_libos();
 
     /* "interrupted" signal may occur during LibOS thread initialization (at which point
      * `cur == NULL`) */
     struct libos_thread* cur = get_cur_thread();
-    if (!cur || is_internal(cur) || context_is_libos(context) || is_in_pal) {
+    if (!cur || is_internal(cur) || is_in_pal) {
+        return;
+    }
+    if (context_is_libos(context)) {
+        /* Interrupted inside the LibOS: nothing is delivered here. A latched
+         * forced-arbitration preemption (patch 0005) is consumed at the
+         * syscall exit boundary, never mid-syscall under LibOS locks. */
         return;
     }
     handle_signal(context);
+    inproc_pkru_resume_context(context);
 }
 
 int init_signal_handling(void) {
@@ -670,6 +768,21 @@ int wakeup_one_thread_on_signal(struct libos_thread* thread, void* arg) {
     return ret;
 }
 
+struct sigterm_wakeup_ctx {
+    struct libos_process* proc;
+};
+
+/* Process-filtered variant of the wakeup walk (patch 0005): in inproc mode
+ * the instance-wide thread list also holds sibling processes' threads; the
+ * host-injected SIGTERM belongs to the current process, so the search for a
+ * thread that has not blocked it must stay inside that process. */
+static int wakeup_own_thread_on_sigterm(struct libos_thread* thread, void* arg) {
+    struct sigterm_wakeup_ctx* ctx = arg;
+    if (thread->process != ctx->proc)
+        return 0;
+    return wakeup_one_thread_on_signal(thread, (void*)(long)SIGTERM);
+}
+
 void pop_unblocked_signal(__sigset_t* mask, struct libos_signal* signal) {
     assert(signal);
     signal->siginfo.si_signo = 0;
@@ -745,8 +858,14 @@ void pop_unblocked_signal(__sigset_t* mask, struct libos_signal* signal) {
              * find another thread that didn't block this signal and wake it up (this covers a
              * common case of one dedicated app thread doing sigtimedwait(SIGTERM) while other
              * threads mark SIGTERM as blocked) */
-            int ret = walk_thread_list(wakeup_one_thread_on_signal, /*arg=*/(void*)SIGTERM,
+            int ret;
+            if (inproc_is_enabled()) {
+                struct sigterm_wakeup_ctx ctx = { .proc = get_cur_process() };
+                ret = walk_thread_list(wakeup_own_thread_on_sigterm, &ctx, /*one_shot=*/true);
+            } else {
+                ret = walk_thread_list(wakeup_one_thread_on_signal, /*arg=*/(void*)SIGTERM,
                                        /*one_shot=*/true);
+            }
             if (ret < 0 && ret != -ESRCH) {
                 log_error("error occured while trying to deliver SIGTERM signal to a thread (%s)",
                           unix_strerror(ret));

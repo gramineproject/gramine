@@ -22,6 +22,38 @@ int _PalVirtualMemoryProtect(void* addr, uint64_t size, pal_prot_flags_t prot) {
     return PAL_ERROR_NOTIMPLEMENTED;
 }
 
+int _PalVirtualMemoryTagKey(void* addr, uint64_t size, int* out_key) {
+    __UNUSED(addr);
+    __UNUSED(size);
+    __UNUSED(out_key);
+    return PAL_ERROR_NOTIMPLEMENTED;
+}
+
+int _PalVirtualMemoryAllocKey(int* out_key) {
+    __UNUSED(out_key);
+    return PAL_ERROR_NOTIMPLEMENTED;
+}
+
+int _PalVirtualMemoryFreeKey(int key) {
+    __UNUSED(key);
+    return PAL_ERROR_NOTIMPLEMENTED;
+}
+
+int _PalVirtualMemoryTagRange(void* addr, uint64_t size, int key) {
+    __UNUSED(addr);
+    __UNUSED(size);
+    __UNUSED(key);
+    return PAL_ERROR_NOTIMPLEMENTED;
+}
+
+int _PalVirtualMemoryRetag(void* addr, uint64_t size, pal_prot_flags_t prot, int key) {
+    __UNUSED(addr);
+    __UNUSED(size);
+    __UNUSED(prot);
+    __UNUSED(key);
+    return PAL_ERROR_NOTIMPLEMENTED;
+}
+
 unsigned long _PalMemoryQuota(void) {
     return 0;
 }

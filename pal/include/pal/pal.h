@@ -266,6 +266,88 @@ int PalVirtualMemoryFree(void* addr, size_t size);
 int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot);
 
 /*!
+ * \brief Allocate a memory protection key and tag a memory range with it.
+ *
+ * \param addr    Start of the range. Must be aligned and non-NULL.
+ * \param size    Size of the range. Must be a positive number, aligned at the
+ *                allocation alignment.
+ * \param out_key Set to the allocated protection key on success.
+ *
+ * The range becomes governed by the returned key: a thread can access its
+ * pages only while its PKRU value permits access for that key. Pages of the
+ * range that are mapped at the time of the call keep their current
+ * protection and gain the key. On the Linux PAL the range must not be mapped
+ * yet; allocations later made inside the range via `PalVirtualMemoryAlloc`
+ * are tagged with the key at allocation time. The key is never freed; at
+ * most one range may be tagged per process.
+ */
+int PalVirtualMemoryTagKey(void* addr, size_t size, int* out_key);
+
+/*!
+ * \brief Allocate a memory protection key without tagging any range.
+ *
+ * \param out_key Set to the allocated protection key on success.
+ *
+ * The key governs no page until a range is tagged or retagged with it
+ * (`PalVirtualMemoryTagKey`, `PalVirtualMemoryTagRange`,
+ * `PalVirtualMemoryRetag`). Keys are a finite resource (16 on x86,
+ * including the default key 0); allocation fails when they are
+ * exhausted. A key is released with `PalVirtualMemoryFreeKey`.
+ */
+int PalVirtualMemoryAllocKey(int* out_key);
+
+/*!
+ * \brief Release a memory protection key allocated by
+ *        `PalVirtualMemoryAllocKey` or `PalVirtualMemoryTagKey`.
+ *
+ * \param key The protection key to release.
+ *
+ * Pages still tagged with the key keep the (now unallocated) key value;
+ * callers must retag or unmap them before releasing the key if a later
+ * allocation of the same key value must not govern them.
+ */
+int PalVirtualMemoryFreeKey(int key);
+
+/*!
+ * \brief Register a protection key as the birth key of a memory range.
+ *
+ * \param addr  Start of the range. Must be aligned and non-NULL.
+ * \param size  Size of the range. Must be a positive number, aligned at
+ *              the allocation alignment.
+ * \param key   A protection key allocated by `PalVirtualMemoryAllocKey`
+ *              or `PalVirtualMemoryTagKey`.
+ *
+ * Allocations later made inside the range via `PalVirtualMemoryAlloc`
+ * are tagged with `key` at allocation time (on the Linux-SGX PAL the
+ * key is applied over the range itself, which is what later commits at
+ * those addresses inherit). Pages already mapped inside the range are
+ * not retagged; use `PalVirtualMemoryRetag` for them.
+ */
+int PalVirtualMemoryTagRange(void* addr, size_t size, int key);
+
+/*!
+ * \brief Change the protection key governing a mapped memory range.
+ *
+ * \param addr  Start of the range. Must be aligned and non-NULL.
+ * \param size  Size of the range. Must be a positive number, aligned at
+ *              the allocation alignment.
+ * \param prot  The protection the range is to stand at. On the Linux
+ *              PAL this protection is applied together with the key.
+ *              On the Linux-SGX PAL the in-enclave protection is
+ *              governed by the enclave page metadata and is not
+ *              changed by this call; the key is applied on the host
+ *              side, which is where the key check is evaluated.
+ * \param key   The protection key to govern the range, or 0 for the
+ *              default (untagged) key.
+ *
+ * The key change is effective when the call returns: unlike an EDMM
+ * protection change there is no deferred completion. A subrange that
+ * is not mapped reports PAL_ERROR_NOMEM, exactly like
+ * `PalVirtualMemoryProtect`.
+ */
+int PalVirtualMemoryRetag(void* addr, size_t size, pal_prot_flags_t prot, int key);
+
+/*!
  * \brief Set upcalls for memory bookkeeping
  *
  * \param alloc         Function to call to get a memory range.
@@ -312,6 +394,25 @@ void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fi
                                                     bool page_was_present));
 
 /*!
+ * \brief Register an upcall that limits the protection used for a memory
+ *        fault's access check (patch 0005)
+ *
+ * The SGX EDMM fault handler asks the bookkeeping layer for a faulting
+ * page's VMA protection and resolves the fault itself when the access is
+ * within that protection. A LibOS that manages some committed pages'
+ * hardware protections itself (below their VMAs' logical protections)
+ * registers this upcall to report the effective protection for such a
+ * page: given the faulting address and the VMA protection, it returns
+ * the protection the access check must use. The handler consults it only
+ * for pages the EDMM tracker records as committed; lazily allocated and
+ * never-committed pages keep the VMA protection, because their faults
+ * belong to the PAL's commit and fill machinery. Only the SGX PAL uses
+ * this upcall.
+ */
+void PalSetMemoryFaultProtLimitUpcall(pal_prot_flags_t (*fault_prot_limit)(
+    uintptr_t addr, pal_prot_flags_t vma_prot));
+
+/*!
  * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
  *
  * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
@@ -323,6 +424,15 @@ void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fi
  * no VMA is ever marked as fill-on-fault.
  */
 bool PalLazyPageFillSupported(void);
+
+/*
+ * Whether `PalVirtualMemoryProtect` really changes hardware page permissions on this PAL
+ * (as opposed to being a no-op). LibOS uses this as the gate for its in-enclave
+ * multi-process support (patch 0005): with a false answer, page permissions cannot be
+ * used to keep one process's private pages inaccessible while another process runs,
+ * and the feature stays disabled.
+ */
+bool PalPageProtectSupported(void);
 
 /*
  * PROCESS CREATION

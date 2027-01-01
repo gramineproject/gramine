@@ -227,6 +227,8 @@ void interrupt_epolls(struct libos_handle* handle);
  * \p handle, i.e. after \p fd was detached from fds map.
  */
 void delete_epoll_items_for_fd(int fd, struct libos_handle* handle);
+void delete_epoll_items_for_handle(struct libos_handle* handle);
+void delete_all_epoll_items(struct libos_handle* epoll_handle);
 
 /*!
  * \brief Check if next `epoll_wait` with `EPOLLET` should trigger for this handle.

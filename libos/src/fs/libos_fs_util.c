@@ -146,7 +146,7 @@ int generic_emulated_mmap(struct libos_handle* hdl, void* addr, size_t size, int
     pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(prot, flags);
     pal_prot_flags_t pal_prot_writable = pal_prot | PAL_PROT_WRITE;
 
-    ret = PalVirtualMemoryAlloc(addr, size, pal_prot_writable);
+    ret = inproc_pal_alloc(addr, size, pal_prot_writable);
     if (ret < 0)
         return pal_to_unix_errno(ret);
 

@@ -9,6 +9,7 @@
 
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_signal.h"
@@ -188,7 +189,14 @@ static long do_poll(struct pollfd* fds, size_t fds_len, uint64_t* timeout_us) {
     }
 
     pal_wait_flags_t* ret_events = pal_events + fds_len;
+    /* Patch 0005: a poll-family wait that can actually block takes the
+     * wait-return ordering pass before the results are written back to
+     * user memory; a zero timeout (which includes the already-have-events
+     * case forced above) never blocks and takes no pass. */
+    bool inproc_blocked = inproc_is_enabled() && (!timeout_us || *timeout_us);
     ret = PalStreamsWaitEvents(fds_len, pal_handles, pal_events, ret_events, timeout_us);
+    if (inproc_blocked)
+        inproc_after_wait();
     if (ret < 0) {
         ret = pal_to_unix_errno(ret);
         if (ret == -EAGAIN) {

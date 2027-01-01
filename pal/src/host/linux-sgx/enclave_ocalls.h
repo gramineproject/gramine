@@ -157,3 +157,7 @@ int ocall_get_qe_targetinfo(sgx_target_info_t* qe_targetinfo);
 int ocall_edmm_restrict_pages_perm(uint64_t addr, size_t count, uint64_t prot);
 int ocall_edmm_modify_pages_type(uint64_t addr, size_t count, uint64_t type);
 int ocall_edmm_remove_pages(uint64_t addr, size_t count);
+int ocall_tag_protection_key(uint64_t addr, size_t size, int* out_key);
+int ocall_alloc_protection_key(int* out_key);
+int ocall_free_protection_key(int key);
+int ocall_retag_protection_key(uint64_t addr, size_t size, int key);

@@ -24,6 +24,7 @@
 #include "libos_checkpoint.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_pollable_event.h"
 #include "libos_refcount.h"
@@ -261,6 +262,64 @@ void delete_epoll_items_for_fd(int fd, struct libos_handle* handle) {
         } else {
             break;
         }
+    }
+}
+
+void delete_epoll_items_for_handle(struct libos_handle* handle) {
+    /* Remove every item watching `handle`, whichever epoll instance holds it
+     * and whatever fd number it was registered with. This is the file-release
+     * half of the in-enclave epoll rule (see `__detach_fd_handle`): the items
+     * hold a reference on the handle, so they must be unlinked at the moment
+     * the handle's last descriptor goes away, not when the handle is
+     * destroyed (which the items themselves would postpone forever). */
+    while (1) {
+        struct libos_epoll_item* to_unlink = NULL;
+        lock(&handle->lock);
+        struct libos_epoll_item* item;
+        LISTP_FOR_EACH_ENTRY(item, &handle->epoll_items, handle_list) {
+            to_unlink = item;
+            get_epoll_item(item);
+            break;
+        }
+        unlock(&handle->lock);
+
+        if (!to_unlink) {
+            break;
+        }
+
+        struct libos_epoll_handle* epoll = &to_unlink->epoll_handle->info.epoll;
+        lock(&epoll->lock);
+        _unlink_epoll_item(to_unlink);
+        _interrupt_epoll_waiters(epoll);
+        unlock(&epoll->lock);
+        put_epoll_item(to_unlink);
+    }
+}
+
+void delete_all_epoll_items(struct libos_handle* epoll_handle) {
+    /* Remove every item of this epoll instance: the instance-release half of
+     * the rule above. The items hold references to the instance, so an
+     * instance whose descriptors are all closed would otherwise never reach
+     * `epoll_close`, and the handles its items watch would never be
+     * released either. */
+    struct libos_epoll_handle* epoll = &epoll_handle->info.epoll;
+    while (1) {
+        struct libos_epoll_item* to_unlink = NULL;
+        lock(&epoll->lock);
+        struct libos_epoll_item* item;
+        LISTP_FOR_EACH_ENTRY(item, &epoll->items, epoll_list) {
+            to_unlink = item;
+            get_epoll_item(item);
+            break;
+        }
+        if (!to_unlink) {
+            unlock(&epoll->lock);
+            break;
+        }
+        _unlink_epoll_item(to_unlink);
+        _interrupt_epoll_waiters(epoll);
+        unlock(&epoll->lock);
+        put_epoll_item(to_unlink);
     }
 }
 
@@ -632,9 +691,16 @@ static int do_epoll_wait(int epfd, struct epoll_event* events, int maxevents, in
         unlock(&epoll->lock);
 
         if (!have_pending_signals()) {
+            /* Patch 0005: a blocking epoll wait takes the wait-return
+             * ordering pass before the wait results are consumed (the
+             * epoll lock is dropped here). A zero timeout never blocks
+             * and takes no pass. */
+            bool inproc_blocked = inproc_is_enabled() && timeout_ms != 0;
             ret = PalStreamsWaitEvents(items_count + 1, pal_handles, pal_events, pal_ret_events,
                                        timeout_ms == -1 ? NULL : &timeout_us);
             ret = pal_to_unix_errno(ret);
+            if (inproc_blocked)
+                inproc_after_wait();
         } else {
             ret = -EINTR;
         }

@@ -16,7 +16,6 @@ int PalVirtualMemoryAlloc(void* addr, size_t size, pal_prot_flags_t prot) {
     if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size)) {
         return PAL_ERROR_INVAL;
     }
-
     return _PalVirtualMemoryAlloc(addr, size, prot);
 }
 
@@ -24,7 +23,6 @@ int PalVirtualMemoryFree(void* addr, size_t size) {
     if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size)) {
         return PAL_ERROR_INVAL;
     }
-
     return _PalVirtualMemoryFree(addr, size);
 }
 
@@ -32,8 +30,42 @@ int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {
     if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size)) {
         return PAL_ERROR_INVAL;
     }
-
     return _PalVirtualMemoryProtect(addr, size, prot);
+}
+
+int PalVirtualMemoryTagKey(void* addr, size_t size, int* out_key) {
+    if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size) || !out_key) {
+        return PAL_ERROR_INVAL;
+    }
+    return _PalVirtualMemoryTagKey(addr, size, out_key);
+}
+
+int PalVirtualMemoryAllocKey(int* out_key) {
+    if (!out_key) {
+        return PAL_ERROR_INVAL;
+    }
+    return _PalVirtualMemoryAllocKey(out_key);
+}
+
+int PalVirtualMemoryFreeKey(int key) {
+    if (key <= 0) {
+        return PAL_ERROR_INVAL;
+    }
+    return _PalVirtualMemoryFreeKey(key);
+}
+
+int PalVirtualMemoryTagRange(void* addr, size_t size, int key) {
+    if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size) || key < 0) {
+        return PAL_ERROR_INVAL;
+    }
+    return _PalVirtualMemoryTagRange(addr, size, key);
+}
+
+int PalVirtualMemoryRetag(void* addr, size_t size, pal_prot_flags_t prot, int key) {
+    if (!addr || !IS_ALLOC_ALIGNED_PTR(addr) || !size || !IS_ALLOC_ALIGNED(size) || key < 0) {
+        return PAL_ERROR_INVAL;
+    }
+    return _PalVirtualMemoryRetag(addr, size, prot, key);
 }
 
 /*
@@ -63,6 +95,8 @@ static int (*g_mem_bkeep_free_upcall)(uintptr_t addr, size_t size) = NULL;
 int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_prot_flags) = NULL;
 int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr, uintptr_t fill_addr,
                                          bool page_was_present) = NULL;
+pal_prot_flags_t (*g_mem_bkeep_fault_prot_limit_upcall)(uintptr_t addr,
+                                                        pal_prot_flags_t vma_prot) = NULL;
 
 static bool g_initial_mem_disabled = false;
 static uintptr_t g_last_alloc_addr = UINTPTR_MAX;
@@ -87,6 +121,14 @@ void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fi
         BUG();
     }
     g_mem_bkeep_fill_lazy_page_upcall = fill_lazy_page;
+}
+
+void PalSetMemoryFaultProtLimitUpcall(pal_prot_flags_t (*fault_prot_limit)(
+    uintptr_t addr, pal_prot_flags_t vma_prot)) {
+    if (!FIRST_TIME()) {
+        BUG();
+    }
+    g_mem_bkeep_fault_prot_limit_upcall = fault_prot_limit;
 }
 
 static void insert_range_at(size_t idx, uintptr_t addr, size_t size, pal_prot_flags_t prot,

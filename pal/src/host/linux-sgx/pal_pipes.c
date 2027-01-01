@@ -872,6 +872,24 @@ bool pipe_handshake_wait(PAL_HANDLE handle) {
     return true;
 }
 
+size_t pipe_bytes_avail(PAL_HANDLE handle) {
+    if (handle->hdr.type != PAL_TYPE_PIPECLI && handle->hdr.type != PAL_TYPE_PIPE)
+        return 0;
+    if (!__atomic_load_n(&handle->pipe.handshake_done, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!handle->pipe.ssl_ctx)
+        return 0;
+    /* Do not let a readiness query queue behind a blocking operation on
+     * the same context: that operation is already responsible for the
+     * buffered data, and a failed try-lock only means this wait falls
+     * back to the host fd's state. */
+    if (!spinlock_lock_timeout(&handle->pipe.lock, 1000))
+        return 0;
+    size_t bytes = _PalStreamSecureBytesAvail((LIB_SSL_CONTEXT*)handle->pipe.ssl_ctx);
+    spinlock_unlock(&handle->pipe.lock);
+    return bytes;
+}
+
 /*!
  * \brief Read from pipe.
  *

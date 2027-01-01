@@ -107,8 +107,37 @@ struct libos_signal {
     siginfo_t siginfo;
 };
 
+/* For more info see: man signal(7) */
+#define MAX_SIGNAL_LOG 32
+
+struct libos_rt_signal_queue {
+    uint64_t put_idx;
+    uint64_t get_idx;
+    struct libos_signal* queue[MAX_SIGNAL_LOG];
+};
+
+/*
+ * We store standard signals directly inside queue and real-time signals as pointers to objects
+ * obtained via `malloc`.
+ * `pending_mask` stores mask of signals present in this queue.
+ * Accesses to this queue should be protected by a lock.
+ */
+struct libos_signal_queue {
+    __sigset_t pending_mask;
+    struct libos_signal standard_signals[SIGRTMIN - 1];
+    struct libos_rt_signal_queue rt_signal_queues[SIGS_CNT - SIGRTMIN + 1];
+};
+
 void get_all_pending_signals(__sigset_t* set);
 bool have_pending_signals(void);
+
+struct libos_process;
+
+/* Appends a process-directed signal to `proc`'s process-wide queue (patch 0005). The
+ * target process does not need to be the current or the active one; delivery happens
+ * when a thread of `proc` next runs. Returns 0 on success (including a dropped signal
+ * on a full queue, mirroring `append_signal`). */
+int append_process_signal_to(struct libos_process* proc, siginfo_t* info);
 
 /*!
  * \brief Return stack pointer to use in a signal handler.

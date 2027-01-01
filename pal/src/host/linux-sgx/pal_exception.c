@@ -579,6 +579,39 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
             bool needs_fill = !!(prot_flags & PAL_PROT_FILL_ON_FAULT);
             prot_flags &= ~(PAL_PROT_LAZYALLOC | PAL_PROT_FILL_ON_FAULT);
 
+            if (g_mem_bkeep_fault_prot_limit_upcall) {
+                /* The LibOS manages the hardware protection of the
+                 * pages it bookkeeps itself and may hold it below the
+                 * VMA's logical protection (patch 0005's in-enclave
+                 * frame layer): the access check below must use the
+                 * LibOS's effective protection for the page, so the
+                 * fault propagates to the LibOS handler instead of
+                 * being retried here against a protection the hardware
+                 * does not currently grant. The upcall returns the VMA
+                 * protection unchanged for pages the frame layer does
+                 * not manage, so a stock lazily allocated record keeps
+                 * the commit and fill machinery below; a managed
+                 * record's page whose content lives in its frame-table
+                 * entry (a sealed materialized page, an unmaterialized
+                 * page) limits to the protection its fill publishes it
+                 * with, so the fill machinery below serves the accesses
+                 * within it and an access beyond it propagates to the
+                 * LibOS handler for the frame layer's own resolution.
+                 * The consultation is unconditional: it must also cover
+                 * a page the tracker records as neither committed nor
+                 * lazy (a page a previous tenant freed and no tenant
+                 * has committed since, which the switch-in walk
+                 * re-established without leaving tracker state). For
+                 * such a page the limit's no-access answer for an
+                 * unmaterialized entry-backed page is the only thing
+                 * that stops the plain lazy commit below from
+                 * publishing a zero page over the entry's content
+                 * (measured: a fork child read its snapshot's libc
+                 * data pages as zeros after a sibling's exec freed
+                 * them, 39:10x). */
+                prot_flags = g_mem_bkeep_fault_prot_limit_upcall(addr, prot_flags);
+            }
+
             if (((ctx.err & ERRCD_W) && !(prot_flags & PAL_PROT_WRITE)) ||
                 ((ctx.err & ERRCD_I) && !(prot_flags & PAL_PROT_EXEC)) ||
                 /* This checks insufficient read access, e.g., reading a `PROT_NONE` page or the
@@ -649,6 +682,20 @@ fill_attempt:
                 ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr, /*fill_addr=*/0,
                                                         /*page_was_present=*/true);
             } else {
+                /* No birth key is applied to this page here, although
+                 * it may lie in a registered birth range (patch 0005;
+                 * see `sgx_edmm_apply_birth_key`): applying a key to
+                 * the pending page before the publish is measured to
+                 * break the publish itself (the host's protection
+                 * change on a pending page makes its EACCEPTCOPY
+                 * return PAGE_NOT_MODIFIABLE on every attempt). The
+                 * fill path does not need it: a fill that installs
+                 * frame-layer content retags the page to its owner's
+                 * key as its closing step, and a fill the LibOS
+                 * declines publishes stock content, which carries no
+                 * frame-layer state for a birth key to guard. Pages
+                 * committed through `sgx_edmm_add_pages` do receive
+                 * the birth key there. */
                 memset(g_fill_bounce_page, 0, PAGE_SIZE);
                 ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr,
                                                         (uintptr_t)g_fill_bounce_page,

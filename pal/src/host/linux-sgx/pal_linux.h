@@ -202,6 +202,7 @@ int _PalStreamSecureFree(LIB_SSL_CONTEXT* ssl_ctx);
 int _PalStreamSecureRead(LIB_SSL_CONTEXT* ssl_ctx, uint8_t* buf, size_t len, bool is_blocking);
 int _PalStreamSecureWrite(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t* buf, size_t len,
                           bool is_blocking);
+size_t _PalStreamSecureBytesAvail(LIB_SSL_CONTEXT* ssl_ctx);
 int _PalStreamSecureSave(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t** obuf, size_t* olen);
 
 void fixup_socket_handle_after_deserialization(PAL_HANDLE handle);

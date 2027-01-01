@@ -108,4 +108,5 @@ int lib_SSLFree(LIB_SSL_CONTEXT* ssl_ctx);
 int lib_SSLHandshake(LIB_SSL_CONTEXT* ssl_ctx);
 int lib_SSLRead(LIB_SSL_CONTEXT* ssl_ctx, uint8_t* buf, size_t buf_size);
 int lib_SSLWrite(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t* buf, size_t buf_size);
+size_t lib_SSLBytesAvail(LIB_SSL_CONTEXT* ssl_ctx);
 int lib_SSLSave(LIB_SSL_CONTEXT* ssl_ctx, uint8_t* buf, size_t buf_size, size_t* out_size);

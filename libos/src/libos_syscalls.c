@@ -32,6 +32,13 @@ typedef arch_syscall_arg_t (*six_args_syscall_t)(arch_syscall_arg_t, arch_syscal
 __attribute__((no_sanitize("function")))
 #endif
 noreturn void libos_emulate_syscall(PAL_CONTEXT* context) {
+    /* Patch 0005: entering the LibOS from user code opens the frame
+     * pool's protection key for this thread; the return path below
+     * closes it again before resuming user code (see
+     * `g_inproc_pool_pkey` in libos_inproc.h). No-op when the pool is
+     * untagged. */
+    inproc_pkru_enter_libos();
+
     LIBOS_TCB_SET(context.regs, context);
 
     unsigned long sysnr = pal_context_get_syscall(context);
@@ -93,6 +100,10 @@ out:
 
     LIBOS_TCB_SET(context.syscall_nr, -1);
     LIBOS_TCB_SET(context.regs, NULL);
+
+    /* Patch 0005: user code resumes with the frame pool's protection
+     * key disabled (see the entry of this function). */
+    inproc_pkru_enter_user();
 
     return_from_syscall(context);
 }

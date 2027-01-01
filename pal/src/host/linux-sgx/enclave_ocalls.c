@@ -2433,6 +2433,135 @@ out:
     return ret;
 }
 
+int ocall_tag_protection_key(uint64_t addr, size_t size, int* out_key) {
+    int ret;
+    void* old_ustack = sgx_prepare_ustack();
+
+    struct ocall_tag_protection_key* ocall_args;
+    ocall_args = sgx_alloc_on_ustack_aligned(sizeof(*ocall_args), alignof(*ocall_args));
+    if (!ocall_args) {
+        ret = -EPERM;
+        goto out;
+    }
+
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->addr, addr);
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->size, size);
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->key, -1);
+
+    do {
+        ret = sgx_exitless_ocall(OCALL_TAG_PROTECTION_KEY, ocall_args);
+    } while (ret == -EINTR);
+    if (ret < 0) {
+        if (ret != -EINVAL && ret != -EPERM && ret != -EFAULT) {
+            ret = -EPERM;
+        }
+        goto out;
+    }
+
+    *out_key = ocall_args->key;
+    ret = 0;
+
+out:
+    sgx_reset_ustack(old_ustack);
+    return ret;
+}
+
+int ocall_alloc_protection_key(int* out_key) {
+    int ret;
+    void* old_ustack = sgx_prepare_ustack();
+
+    struct ocall_alloc_protection_key* ocall_args;
+    ocall_args = sgx_alloc_on_ustack_aligned(sizeof(*ocall_args), alignof(*ocall_args));
+    if (!ocall_args) {
+        ret = -EPERM;
+        goto out;
+    }
+
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->key, -1);
+
+    do {
+        ret = sgx_exitless_ocall(OCALL_ALLOC_PROTECTION_KEY, ocall_args);
+    } while (ret == -EINTR);
+    if (ret < 0) {
+        if (ret != -EINVAL && ret != -EPERM && ret != -EFAULT) {
+            ret = -EPERM;
+        }
+        goto out;
+    }
+
+    *out_key = ocall_args->key;
+    ret = 0;
+
+out:
+    sgx_reset_ustack(old_ustack);
+    return ret;
+}
+
+int ocall_free_protection_key(int key) {
+    int ret;
+    void* old_ustack = sgx_prepare_ustack();
+
+    struct ocall_free_protection_key* ocall_args;
+    ocall_args = sgx_alloc_on_ustack_aligned(sizeof(*ocall_args), alignof(*ocall_args));
+    if (!ocall_args) {
+        ret = -EPERM;
+        goto out;
+    }
+
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->key, key);
+
+    do {
+        ret = sgx_exitless_ocall(OCALL_FREE_PROTECTION_KEY, ocall_args);
+    } while (ret == -EINTR);
+    if (ret < 0) {
+        if (ret != -EINVAL && ret != -EPERM && ret != -EFAULT) {
+            ret = -EPERM;
+        }
+        goto out;
+    }
+
+    ret = 0;
+
+out:
+    sgx_reset_ustack(old_ustack);
+    return ret;
+}
+
+int ocall_retag_protection_key(uint64_t addr, size_t size, int key) {
+    int ret;
+    void* old_ustack = sgx_prepare_ustack();
+
+    struct ocall_retag_protection_key* ocall_args;
+    ocall_args = sgx_alloc_on_ustack_aligned(sizeof(*ocall_args), alignof(*ocall_args));
+    if (!ocall_args) {
+        ret = -EPERM;
+        goto out;
+    }
+
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->addr, addr);
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->size, size);
+    COPY_VALUE_TO_UNTRUSTED(&ocall_args->key, key);
+
+    do {
+        ret = sgx_exitless_ocall(OCALL_RETAG_PROTECTION_KEY, ocall_args);
+    } while (ret == -EINTR);
+    if (ret < 0) {
+        /* -ENOMEM passes through: a retag over an unmapped subrange
+         * reports it exactly like a protect does, and the caller
+         * distinguishes it from a real failure. */
+        if (ret != -EINVAL && ret != -EPERM && ret != -EFAULT && ret != -ENOMEM) {
+            ret = -EPERM;
+        }
+        goto out;
+    }
+
+    ret = 0;
+
+out:
+    sgx_reset_ustack(old_ustack);
+    return ret;
+}
+
 int ocall_edmm_modify_pages_type(uint64_t addr, size_t count, uint64_t type) {
     int ret;
     void* old_ustack = sgx_prepare_ustack();

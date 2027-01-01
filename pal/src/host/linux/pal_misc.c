@@ -31,6 +31,11 @@ bool _PalLazyPageFillSupported(void) {
     return false;
 }
 
+bool _PalPageProtectSupported(void) {
+    /* The Linux PAL implements `PalVirtualMemoryProtect` with a real `mprotect`. */
+    return true;
+}
+
 int _PalSystemTimeQuery(uint64_t* out_usec) {
     struct timespec time;
     int ret;

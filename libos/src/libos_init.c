@@ -14,6 +14,7 @@
 #include "libos_fs.h"
 #include "libos_fs_lock.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_accept_driver.h"
 #include "libos_ipc.h"
@@ -118,7 +119,7 @@ static void* allocate_stack(size_t size, size_t protect_size, bool user) {
     }
 
     bool need_mem_free = false;
-    ret = PalVirtualMemoryAlloc(stack, size + protect_size, /*prot=*/0);
+    ret = inproc_pal_alloc(stack, size + protect_size, /*prot=*/0);
     if (ret < 0) {
         goto out_fail;
     }
@@ -448,6 +449,10 @@ noreturn void libos_init(const char* const* argv, const char* const* envp) {
 
     RUN_INIT(init_ipc);
     RUN_INIT(init_process);
+    /* In-enclave multi-process setup (patch 0005): must run before `init_threading`
+     * and the ELF loading so that address allocations are already subject to the
+     * zone layout. A no-op unless `libos.inproc_processes` is set. */
+    RUN_INIT(inproc_init);
     RUN_INIT(init_threading);
     RUN_INIT(init_mount_root);
     RUN_INIT(init_mount);
@@ -459,6 +464,12 @@ noreturn void libos_init(const char* const* argv, const char* const* envp) {
 
     /* Update log prefix after we initialized `g_process.exec` */
     log_setprefix(libos_get_tcb());
+
+    /* Patch 0005: classify the initial process by its image's ELF type
+     * (slot form for ET_DYN, window form for ET_EXEC) now that the exec
+     * handle is settled and before the initial stack and image are
+     * placed, so both land in the process's own span. */
+    RUN_INIT(inproc_classify_initial);
 
     RUN_INIT(init_async_worker);
 

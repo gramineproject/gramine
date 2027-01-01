@@ -25,6 +25,7 @@
 #include "libos_flags_conv.h"
 #include "libos_fs.h"
 #include "libos_handle.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -324,7 +325,7 @@ static int execute_loadcmd(const struct loadcmd* c, elf_addr_t base_diff,
             return ret;
         }
 
-        if ((ret = PalVirtualMemoryAlloc(zero_page_start, zero_page_size, zero_pal_prot)) < 0) {
+        if ((ret = inproc_pal_alloc(zero_page_start, zero_page_size, zero_pal_prot)) < 0) {
             log_debug("cannot map zero-fill pages");
             return pal_to_unix_errno(ret);
         }
@@ -853,6 +854,15 @@ int check_elf_object(struct libos_handle* file) {
     return load_elf_header(file, &ehdr);
 }
 
+int rtld_peek_elf_type(struct libos_handle* file, uint16_t* out_type) {
+    elf_ehdr_t ehdr;
+    int ret = load_elf_header(file, &ehdr);
+    if (ret < 0)
+        return ret;
+    *out_type = ehdr.e_type;
+    return 0;
+}
+
 int load_elf_object(struct libos_handle* file, struct link_map** out_map) {
     int ret;
     assert(file);
@@ -999,7 +1009,13 @@ static int vdso_map_init(void) {
         return ret;
     }
 
-    ret = PalVirtualMemoryAlloc(addr, ALLOC_ALIGN_UP(vdso_so_size), PAL_PROT_READ | PAL_PROT_WRITE);
+    /* The address was picked against this process's own VMA tree;
+     * under the in-enclave multi-process mode a parked process's
+     * ranges stay allocated in the PAL at the same addresses (the
+     * vDSO lands at the same address in every exec of the same
+     * image), so allocate through the wrapper that releases a
+     * colliding parked range on demand. */
+    ret = inproc_pal_alloc(addr, ALLOC_ALIGN_UP(vdso_so_size), PAL_PROT_READ | PAL_PROT_WRITE);
     if (ret < 0) {
         return pal_to_unix_errno(ret);
     }

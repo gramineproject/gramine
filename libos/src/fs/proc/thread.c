@@ -9,6 +9,7 @@
 
 #include "libos_fs.h"
 #include "libos_fs_pseudo.h"
+#include "libos_inproc.h"
 #include "libos_lock.h"
 #include "libos_process.h"
 #include "libos_rwlock.h"
@@ -204,6 +205,11 @@ struct walk_thread_arg {
 
 static int walk_cb(struct libos_thread* thread, void* arg) {
     struct walk_thread_arg* args = arg;
+
+    /* In inproc mode /proc/self/task lists only the reading process's own
+     * threads (patch 0005); the instance-wide list also holds siblings'. */
+    if (inproc_is_enabled() && thread->process != get_cur_process())
+        return 0;
 
     IDTYPE pid = thread->tid;
     char name[11];
@@ -440,7 +446,10 @@ int proc_thread_statm_load(struct libos_dentry* dent, char** out_data, size_t* o
 }
 
 static int thread_count(struct libos_thread* thread, void* arg) {
-    __UNUSED(thread);
+    /* In inproc mode the count is the reading process's own thread count
+     * (patch 0005); the instance-wide list also holds siblings' threads. */
+    if (inproc_is_enabled() && thread->process != get_cur_process())
+        return 0;
     (*(uint64_t*)arg)++;
     return 1;
 }

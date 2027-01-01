@@ -427,6 +427,10 @@ int lib_SSLWrite(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t* buf, size_t buf_size) 
     return ret;
 }
 
+size_t lib_SSLBytesAvail(LIB_SSL_CONTEXT* ssl_ctx) {
+    return mbedtls_ssl_get_bytes_avail(&ssl_ctx->ssl);
+}
+
 int lib_SSLSave(LIB_SSL_CONTEXT* ssl_ctx, uint8_t* buf, size_t buf_size, size_t* out_size) {
     int ret = mbedtls_ssl_context_save(&ssl_ctx->ssl, buf, buf_size, out_size);
     if (ret == MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL) {

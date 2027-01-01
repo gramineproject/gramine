@@ -47,6 +47,10 @@ struct page_cache_entry {
     /* MAP_PRIVATE pages are never written back and never evicted (there is no backing
      * store for their dirty content); they stay resident until unmapped. */
     bool pinned;
+    /* The page was written back and then write-protected at the PAL, so the next
+     * store through the mapping faults and re-dirties the entry (the fill's
+     * present branch). Only ever set on a clean, may-store entry. */
+    bool write_protected;
     struct page_cache_entry* hash_next;
     struct page_cache_entry* lru_prev; /* towards most-recently-used */
     struct page_cache_entry* lru_next; /* towards least-recently-used */
@@ -214,6 +218,14 @@ static bool page_cache_page_committed(uintptr_t addr) {
  * end of file are never written: like Linux, stores beyond EOF live only in the mapping
  * and are discarded on write-back; the file grows only through write/ftruncate.
  */
+/* Whether the mapping this page is resident for may still be stored through:
+ * a shared writable mapping (a private one is pinned instead). Stores through
+ * such a mapping are invisible to the cache, which is why the fill marks its
+ * pages dirty from the start. */
+static bool entry_may_store(struct page_cache_entry* entry) {
+    return !entry->pinned && (entry->prot & PROT_WRITE);
+}
+
 static int write_back_page_locked(struct page_cache_entry* entry) {
     if (entry->state != PAGE_CACHE_RESIDENT_DIRTY)
         return 0;
@@ -224,7 +236,15 @@ static int write_back_page_locked(struct page_cache_entry* entry) {
     file_off_t file_size = entry->inode->size;
     uint64_t page_start = entry->page_index * PAGE_SIZE;
     if (page_start >= (uint64_t)file_size) {
+        /* Entirely beyond the file's end: the write-back itself discards such
+         * stores permanently, so the content is final. A protected page returns
+         * to the mapping's own protection. */
         entry->state = PAGE_CACHE_RESIDENT_CLEAN;
+        if (entry->write_protected) {
+            entry->write_protected = false;
+            (void)PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE,
+                                          LINUX_PROT_TO_PAL(entry->prot, /*flags=*/0));
+        }
         return 0;
     }
     size_t len = PAGE_SIZE;
@@ -236,7 +256,22 @@ static int write_back_page_locked(struct page_cache_entry* entry) {
                                    &count);
     if (ret < 0)
         return ret;
-    entry->state = PAGE_CACHE_RESIDENT_CLEAN;
+    if (entry_may_store(entry)) {
+        /* The page is current in the file now, but a store through the mapping
+         * would diverge it invisibly (no fault, no hook). Write-protect the page
+         * so the next store faults and the fill's present branch re-dirties the
+         * entry before the store lands. If the protection cannot be applied,
+         * fall back to staying dirty: correct, only slower. */
+        entry->state = PAGE_CACHE_RESIDENT_CLEAN;
+        entry->write_protected = false;
+        int pret = PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE, PAL_PROT_READ);
+        if (pret == 0)
+            entry->write_protected = true;
+        else
+            entry->state = PAGE_CACHE_RESIDENT_DIRTY;
+    } else {
+        entry->state = PAGE_CACHE_RESIDENT_CLEAN;
+    }
     return 0;
 }
 
@@ -257,6 +292,7 @@ static int evict_entry_locked(struct page_cache_entry* entry) {
         return pal_to_unix_errno(ret);
 
     entry->state = PAGE_CACHE_EVICTED;
+    entry->write_protected = false;
     g_page_cache_resident_count--;
     /* Move to the LRU tail: an evicted entry costs no memory, keep it findable. */
     lru_remove_locked(entry);
@@ -326,6 +362,15 @@ int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_i
              * it). Only the bookkeeping follows the mapping that faulted now; in
              * particular the page is not refilled, so anything the mapping stored
              * through it stays. */
+            if (entry->write_protected) {
+                /* A store faulted on a written-back page: re-dirty the entry and
+                 * restore the mapping's protection so the store can land. */
+                entry->write_protected = false;
+                entry->state = PAGE_CACHE_RESIDENT_DIRTY;
+                (void)PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE,
+                                              LINUX_PROT_TO_PAL(vma_info->prot,
+                                                                vma_info->flags));
+            }
             entry->prot = vma_info->prot;
             entry->pinned = !!(vma_info->flags & MAP_PRIVATE);
             lru_touch_locked(entry);
@@ -386,9 +431,31 @@ int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_i
         entry->enc = enc;
     }
 
+    /* A fill for a page the PAL already committed (`page_was_present`) has
+     * no bounce page: `fill_addr` is 0, and the page must be filled in
+     * place, at its own address. Such a page's contents are the cache's
+     * only if the entry above is resident at this address (the early
+     * return handled that); in every state that reaches here (entry
+     * evicted or absent: the page was committed by a path that ran no
+     * fill, and still holds placeholder contents) the page must be
+     * filled where it stands: widen it to writable for the fill, and
+     * restore the mapping's protection afterwards (on failure, no
+     * protection at all: the contents are not vouched for, so no access
+     * may consume them, and a later fault retries the fill). */
+    uintptr_t dest = fill_addr;
+    if (page_was_present) {
+        dest = page_addr;
+        int pret = PalVirtualMemoryProtect((void*)page_addr, PAGE_SIZE,
+                                           PAL_PROT_READ | PAL_PROT_WRITE);
+        if (pret < 0) {
+            spinlock_unlock(&g_page_cache_lock);
+            return pal_to_unix_errno(pret);
+        }
+    }
+
     int ret;
     if (sibling) {
-        memcpy((void*)fill_addr, (void*)sibling->addr, PAGE_SIZE);
+        memcpy((void*)dest, (void*)sibling->addr, PAGE_SIZE);
         entry->state = sibling->state;
         ret = 0;
     } else {
@@ -396,18 +463,36 @@ int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_i
         if (file_offset + to_read > (uint64_t)file_size)
             to_read = (size_t)(file_size - file_offset);
         size_t count = 0;
-        ret = encrypted_file_read(enc, (void*)fill_addr, to_read, (file_off_t)file_offset,
+        ret = encrypted_file_read(enc, (void*)dest, to_read, (file_off_t)file_offset,
                                   &count);
         if (ret == 0 && count < to_read)
             ret = -EIO;
         if (ret == 0 && to_read < PAGE_SIZE)
-            memset((void*)(fill_addr + to_read), 0, PAGE_SIZE - to_read);
+            memset((void*)(dest + to_read), 0, PAGE_SIZE - to_read);
         if (ret == 0) {
             /* A writable shared mapping may be stored through at any time without a
              * fault, so its pages are conservatively dirty from the start: they are
              * written back on msync and before eviction. */
             bool may_store = (vma_info->flags & MAP_SHARED) && (vma_info->prot & PROT_WRITE);
             entry->state = may_store ? PAGE_CACHE_RESIDENT_DIRTY : PAGE_CACHE_RESIDENT_CLEAN;
+        }
+    }
+    if (page_was_present) {
+        /* Restore the in-place page's protection: the mapping's own on
+         * success; on failure, none (see the widen above). A failed
+         * restore on the success path fails the fill the same way: the
+         * entry must not read resident over a page whose protection is
+         * not the mapping's. */
+        int pret = PalVirtualMemoryProtect((void*)page_addr, PAGE_SIZE,
+                                           ret == 0
+                                               ? LINUX_PROT_TO_PAL(vma_info->prot,
+                                                                   vma_info->flags)
+                                               : 0);
+        if (pret < 0 && ret == 0) {
+            (void)PalVirtualMemoryProtect((void*)page_addr, PAGE_SIZE, 0);
+            entry->state = PAGE_CACHE_EVICTED;
+            spinlock_unlock(&g_page_cache_lock);
+            return pal_to_unix_errno(pret);
         }
     }
     if (ret < 0) {
@@ -418,6 +503,7 @@ int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_i
 
     entry->prot = vma_info->prot;
     entry->pinned = !!(vma_info->flags & MAP_PRIVATE);
+    entry->write_protected = false;
     if (becomes_resident)
         g_page_cache_resident_count++;
     lru_touch_locked(entry);
@@ -434,7 +520,7 @@ int page_cache_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot,
     /* Allocate the whole range lazily and read nothing: pages are committed by the PAL
      * on first access and filled by `page_cache_fill_page`. */
     pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(prot, flags) | PAL_PROT_LAZYALLOC;
-    int ret = PalVirtualMemoryAlloc(addr, size, pal_prot);
+    int ret = inproc_pal_alloc(addr, size, pal_prot);
     if (ret < 0)
         return pal_to_unix_errno(ret);
 
@@ -473,6 +559,126 @@ int page_cache_msync(struct libos_handle* hdl, void* addr, size_t size, int prot
     return ret;
 }
 
+int page_cache_resident_prot(uintptr_t addr, struct libos_handle* file, uint64_t page_index,
+                             int prot, int map_flags, pal_prot_flags_t* out_prot) {
+    spinlock_lock(&g_page_cache_lock);
+    struct page_cache_entry* entry = find_entry_by_addr_locked(addr);
+    if (entry) {
+        *out_prot = entry->write_protected ? PAL_PROT_READ
+                                           : LINUX_PROT_TO_PAL(entry->prot, /*flags=*/0);
+        spinlock_unlock(&g_page_cache_lock);
+        return 0;
+    }
+
+    /* No entry covers the page, so the residence that would vouch for it is
+     * gone. That state has one producer: the unmap path frees a range's
+     * entries before the range's pages, and a range the shared-zone unmap
+     * seals instead of freeing (a partial unmap, or one that is not the
+     * allocation's last reference) leaves the published page standing
+     * present under the sealed key, its entry destroyed, the fill's content
+     * in place; a later mapping of the same range meets that page at its
+     * first touch. The vouch therefore falls to the content itself: the
+     * standing page is the file page's current content, byte for byte (the
+     * tail past the end of file zero, as a fill leaves it), or the miss
+     * stands. On a match the entry is registered exactly as a fill's tail
+     * registers it, so the healed page is indistinguishable from a
+     * published one. A page at or past the end of file, a short read and
+     * any content mismatch all keep the miss. */
+    if (!file || !file->inode || !file->inode->data) {
+        spinlock_unlock(&g_page_cache_lock);
+        return -ENOENT;
+    }
+    struct libos_inode* inode = file->inode;
+    struct libos_encrypted_file* enc = inode->data;
+    uint64_t file_offset = page_index * PAGE_SIZE;
+    if (file_offset >= (uint64_t)inode->size) {
+        spinlock_unlock(&g_page_cache_lock);
+        return -ENOENT;
+    }
+    size_t valid = PAGE_SIZE;
+    if (file_offset + valid > (uint64_t)inode->size)
+        valid = (size_t)((uint64_t)inode->size - file_offset);
+
+    uint8_t* bounce = malloc(PAGE_SIZE);
+    if (!bounce) {
+        spinlock_unlock(&g_page_cache_lock);
+        return -ENOENT;
+    }
+    size_t count = 0;
+    int ret = encrypted_file_read(enc, bounce, valid, (file_off_t)file_offset, &count);
+    if (ret == 0 && count == valid) {
+        memset(bounce + valid, 0, PAGE_SIZE - valid);
+        if (memcmp(bounce, (const void*)addr, PAGE_SIZE) != 0)
+            ret = -ENOENT;
+    } else {
+        ret = -ENOENT;
+    }
+    free(bounce);
+    if (ret < 0) {
+        spinlock_unlock(&g_page_cache_lock);
+        return ret;
+    }
+
+    entry = malloc(sizeof(*entry));
+    if (!entry) {
+        spinlock_unlock(&g_page_cache_lock);
+        return -ENOENT;
+    }
+    memset(entry, 0, sizeof(*entry));
+    entry->inode = inode;
+    entry->enc = enc;
+    entry->page_index = page_index;
+    entry->addr = addr;
+    /* A writable shared mapping may be stored through at any time without a
+     * fault, so its pages are conservatively dirty from the start, exactly
+     * as the fill registers them. */
+    entry->state = ((map_flags & MAP_SHARED) && (prot & PROT_WRITE))
+                       ? PAGE_CACHE_RESIDENT_DIRTY
+                       : PAGE_CACHE_RESIDENT_CLEAN;
+    entry->prot = prot;
+    entry->pinned = !!(map_flags & MAP_PRIVATE);
+    hash_insert_locked(entry);
+    lru_push_front_locked(entry);
+    g_page_cache_resident_count++;
+    *out_prot = LINUX_PROT_TO_PAL(prot, /*flags=*/0);
+    spinlock_unlock(&g_page_cache_lock);
+    return 0;
+}
+
+void page_cache_evict_range(struct libos_inode* inode, uintptr_t begin, uintptr_t end) {
+    spinlock_lock(&g_page_cache_lock);
+    struct page_cache_entry* entry = g_page_cache_lru_head;
+    while (entry) {
+        struct page_cache_entry* next = entry->lru_next;
+        if (entry->inode == inode && entry->addr >= begin && entry->addr < end &&
+                entry->state != PAGE_CACHE_EVICTED && !entry->pinned) {
+            /* Lightweight hand-back: write back only a dirty page (a clean one,
+             * write-protected or not, is current in the file by construction),
+             * then flip the entry without evict_entry_locked's per-page PAL
+             * free-and-realloc: the caller's whole-range free and re-alloc reset
+             * the PAL tracker for these addresses wholesale. A page whose
+             * write-back fails stays resident, exactly as an unevictable page
+             * does. */
+            if (entry->state != PAGE_CACHE_RESIDENT_DIRTY ||
+                    write_back_page_locked(entry) == 0) {
+                entry->state = PAGE_CACHE_EVICTED;
+                entry->write_protected = false;
+                g_page_cache_resident_count--;
+                lru_remove_locked(entry);
+                entry->lru_next = NULL;
+                entry->lru_prev = g_page_cache_lru_tail;
+                if (g_page_cache_lru_tail)
+                    g_page_cache_lru_tail->lru_next = entry;
+                else
+                    g_page_cache_lru_head = entry;
+                g_page_cache_lru_tail = entry;
+            }
+        }
+        entry = next;
+    }
+    spinlock_unlock(&g_page_cache_lock);
+}
+
 void page_cache_unmap_range(struct libos_vma_info* vma_info, uintptr_t begin, uintptr_t end) {
     if (!vma_info->file || !vma_info->file->inode)
         return;
@@ -503,6 +709,16 @@ void page_cache_unmap_range(struct libos_vma_info* vma_info, uintptr_t begin, ui
  */
 static int page_cache_widen_for_store(struct page_cache_entry* entry,
                                       pal_prot_flags_t* out_restore) {
+    if (entry->write_protected) {
+        /* The page is writable by the mapping but protected read-only by the
+         * cache's write-back tracking; widen it and restore it to read-only. */
+        int ret = PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE,
+                                          LINUX_PROT_TO_PAL(entry->prot, /*flags=*/0));
+        if (ret < 0)
+            return pal_to_unix_errno(ret);
+        *out_restore = PAL_PROT_READ;
+        return 1;
+    }
     if (entry->prot & PROT_WRITE)
         return 0;
     pal_prot_flags_t restore = LINUX_PROT_TO_PAL(entry->prot, /*map_flags=*/0);

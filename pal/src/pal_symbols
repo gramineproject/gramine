@@ -1,9 +1,16 @@
 PalVirtualMemoryAlloc
 PalVirtualMemoryFree
 PalVirtualMemoryProtect
+PalVirtualMemoryTagKey
+PalVirtualMemoryAllocKey
+PalVirtualMemoryFreeKey
+PalVirtualMemoryTagRange
+PalVirtualMemoryRetag
 PalSetMemoryBookkeepingUpcalls
 PalSetLazyPageFillUpcall
+PalSetMemoryFaultProtLimitUpcall
 PalLazyPageFillSupported
+PalPageProtectSupported
 PalThreadCreate
 PalThreadYieldExecution
 PalThreadExit

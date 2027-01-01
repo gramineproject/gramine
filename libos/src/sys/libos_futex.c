@@ -21,7 +21,9 @@
 #include "api.h"
 #include "assert.h"
 #include "avl_tree.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
+#include "libos_process.h"
 #include "libos_refcount.h"
 #include "libos_table.h"
 #include "libos_thread.h"
@@ -50,6 +52,11 @@ struct futex_waiter {
 
 struct libos_futex {
     uint32_t* uaddr;
+    /* Patch 0005: owning process of a futex on a private address (the same virtual
+     * address in another process is a different futex); NULL for futexes on
+     * shared-zone addresses (global, shared by all processes mapping them) and when
+     * the feature is disabled. Part of the tree key. */
+    struct libos_process* owner;
     LISTP_TYPE(futex_waiter) waiters;
     struct avl_tree_node tree_node;
     bool in_tree;
@@ -63,6 +70,8 @@ static bool futex_tree_cmp(struct avl_tree_node* node_a, struct avl_tree_node* n
     struct libos_futex* a = container_of(node_a, struct libos_futex, tree_node);
     struct libos_futex* b = container_of(node_b, struct libos_futex, tree_node);
 
+    if (a->owner != b->owner)
+        return (uintptr_t)a->owner < (uintptr_t)b->owner;
     return (uintptr_t)a->uaddr <= (uintptr_t)b->uaddr;
 }
 
@@ -83,6 +92,9 @@ static void put_futex(struct libos_futex* futex) {
 /* Since we distinguish futexes by their virtual address, we can as well create a total ordering
  * based on it. */
 static int cmp_futexes(struct libos_futex* futex1, struct libos_futex* futex2) {
+    if (futex1->owner != futex2->owner) {
+        return (uintptr_t)futex1->owner < (uintptr_t)futex2->owner ? -1 : 1;
+    }
     uintptr_t f1 = (uintptr_t)futex1->uaddr;
     uintptr_t f2 = (uintptr_t)futex2->uaddr;
 
@@ -268,6 +280,16 @@ static void move_futex_waiter(struct futex_waiter* waiter, struct libos_futex* f
     LISTP_ADD_TAIL(waiter, &futex2->waiters, list);
 }
 
+/* Patch 0005: a futex on a private address belongs to the process owning the
+ * address; a futex on a shared-zone address is global (owner NULL), so processes
+ * sharing the mapping wait and wake on the same futex. With the feature disabled
+ * all futexes are global, as before. */
+static struct libos_process* futex_owner_for(uint32_t* uaddr) {
+    if (!inproc_is_enabled() || inproc_addr_is_shared(uaddr))
+        return NULL;
+    return get_cur_process();
+}
+
 /*
  * Creates a new futex.
  * Sets the new futex refcount to 1.
@@ -283,6 +305,7 @@ static struct libos_futex* create_new_futex(uint32_t* uaddr) {
     refcount_set(&futex->_ref_count, 1);
 
     futex->uaddr = uaddr;
+    futex->owner = futex_owner_for(uaddr);
     futex->in_tree = false;
     INIT_LISTP(&futex->waiters);
     spinlock_init(&futex->lock);
@@ -295,11 +318,13 @@ static struct libos_futex* create_new_futex(uint32_t* uaddr) {
  * Must be called with `g_futex_tree_lock` held.
  * Increases refcount of futex by 1.
  */
-static struct libos_futex* find_futex(uint32_t* uaddr) {
+static struct libos_futex* find_futex_with_owner(uint32_t* uaddr,
+                                                 struct libos_process* owner) {
     assert(spinlock_is_locked(&g_futex_tree_lock));
     struct libos_futex* futex = NULL;
     struct libos_futex cmp_arg = {
-        .uaddr = uaddr
+        .uaddr = uaddr,
+        .owner = owner,
     };
     struct avl_tree_node* node = avl_tree_find(&g_futex_tree, &cmp_arg.tree_node);
     if (!node) {
@@ -309,6 +334,10 @@ static struct libos_futex* find_futex(uint32_t* uaddr) {
     futex = container_of(node, struct libos_futex, tree_node);
     get_futex(futex);
     return futex;
+}
+
+static struct libos_futex* find_futex(uint32_t* uaddr) {
+    return find_futex_with_owner(uaddr, futex_owner_for(uaddr));
 }
 
 static int futex_wait(uint32_t* uaddr, uint32_t val, uint64_t* timeout, uint32_t bitset) {
@@ -440,7 +469,8 @@ static int move_to_wake_queue(struct libos_futex* futex, uint32_t bitset, int to
     return woken;
 }
 
-static int futex_wake(uint32_t* uaddr, int to_wake, uint32_t bitset) {
+static int futex_wake_with_owner(uint32_t* uaddr, int to_wake, uint32_t bitset,
+                                 struct libos_process* owner) {
     struct libos_futex* futex;
     struct wake_queue_head queue = {.first = WAKE_QUEUE_TAIL};
     int woken = 0;
@@ -450,7 +480,7 @@ static int futex_wake(uint32_t* uaddr, int to_wake, uint32_t bitset) {
     }
 
     spinlock_lock(&g_futex_tree_lock);
-    futex = find_futex(uaddr);
+    futex = find_futex_with_owner(uaddr, owner);
     if (!futex) {
         spinlock_unlock(&g_futex_tree_lock);
         return 0;
@@ -473,6 +503,10 @@ static int futex_wake(uint32_t* uaddr, int to_wake, uint32_t bitset) {
     put_futex(futex);
 
     return woken;
+}
+
+static int futex_wake(uint32_t* uaddr, int to_wake, uint32_t bitset) {
+    return futex_wake_with_owner(uaddr, to_wake, bitset, futex_owner_for(uaddr));
 }
 
 /*
@@ -984,4 +1018,19 @@ void release_clear_child_tid(int* clear_child_tid) {
     /* child thread exited, now parent can wake up */
     __atomic_store_n(clear_child_tid, 0, __ATOMIC_RELEASE);
     futex_wake((uint32_t*)clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY);
+}
+
+void release_clear_child_tid_for_process(int* clear_child_tid, struct libos_process* owner) {
+    if (!clear_child_tid || !IS_ALIGNED_PTR(clear_child_tid, alignof(*clear_child_tid)) ||
+        !is_user_memory_writable(clear_child_tid, sizeof(*clear_child_tid)))
+        return;
+
+    /* child thread exited, now parent can wake up */
+    __atomic_store_n(clear_child_tid, 0, __ATOMIC_RELEASE);
+    /* A futex on a shared-zone address is global (owner NULL); a private one
+     * belongs to `owner`, which is not necessarily the calling thread's
+     * process (this release runs when `owner` is activated, on a thread of
+     * the process giving up the window). */
+    struct libos_process* key_owner = inproc_addr_is_shared(clear_child_tid) ? NULL : owner;
+    futex_wake_with_owner((uint32_t*)clear_child_tid, 1, FUTEX_BITSET_MATCH_ANY, key_owner);
 }

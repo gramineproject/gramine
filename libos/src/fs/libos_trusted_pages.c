@@ -102,7 +102,7 @@ int trusted_page_mmap(struct libos_handle* hdl, void* addr, size_t size, int pro
     /* Allocate the whole range lazily and read nothing: pages are committed by the
      * PAL on first access and filled by `trusted_page_fill_page`. */
     pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(prot, flags) | PAL_PROT_LAZYALLOC;
-    int ret = PalVirtualMemoryAlloc(addr, size, pal_prot);
+    int ret = inproc_pal_alloc(addr, size, pal_prot);
     if (ret < 0)
         return pal_to_unix_errno(ret);
 

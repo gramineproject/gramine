@@ -7,7 +7,11 @@
 #include <asm/ioctls.h>
 #include <asm/mman.h>
 #include <asm/poll.h>
+#include <errno.h>
 #include <limits.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <linux/futex.h>
 #include <linux/in.h>
 #include <linux/in6.h>
@@ -742,6 +746,54 @@ static long sgx_ocall_edmm_restrict_pages_perm(void* _args) {
     return edmm_restrict_pages_perm(args->addr, args->count, args->prot);
 }
 
+static long sgx_ocall_tag_protection_key(void* _args) {
+    struct ocall_tag_protection_key* args = _args;
+    long key = syscall(SYS_pkey_alloc, 0, 0);
+    if (key < 0)
+        return -errno;
+    long ret = syscall(SYS_pkey_mprotect, (void*)(uintptr_t)args->addr, args->size,
+                       PROT_READ | PROT_WRITE, (int)key);
+    if (ret < 0)
+        return -errno;
+    args->key = (int32_t)key;
+    return 0;
+}
+
+static long sgx_ocall_alloc_protection_key(void* _args) {
+    struct ocall_alloc_protection_key* args = _args;
+    long key = syscall(SYS_pkey_alloc, 0, 0);
+    if (key < 0)
+        return -errno;
+    args->key = (int32_t)key;
+    return 0;
+}
+
+static long sgx_ocall_free_protection_key(void* _args) {
+    struct ocall_free_protection_key* args = _args;
+    long ret = syscall(SYS_pkey_free, args->key);
+    if (ret < 0)
+        return -errno;
+    return 0;
+}
+
+static long sgx_ocall_retag_protection_key(void* _args) {
+    struct ocall_retag_protection_key* args = _args;
+    /* The key lives in the host page table; the in-enclave
+     * protection is the enclave page metadata's. The host
+     * protection the key is applied with must be the enclave
+     * range's own (read/write/execute): the host page table also
+     * gates instruction fetches, so applying the key with a
+     * narrower protection (read/write, as the pool tag above
+     * uses for its data range) strips executability from every
+     * retagged text page and leaves it unfetchable no matter
+     * what the enclave page metadata says. */
+    long ret = syscall(SYS_pkey_mprotect, (void*)(uintptr_t)args->addr, args->size,
+                       PROT_READ | PROT_WRITE | PROT_EXEC, args->key);
+    if (ret < 0)
+        return -errno;
+    return 0;
+}
+
 sgx_ocall_fn_t ocall_table[OCALL_NR] = {
     [OCALL_EXIT]                     = sgx_ocall_exit,
     [OCALL_MMAP_UNTRUSTED]           = sgx_ocall_mmap_untrusted,
@@ -793,6 +845,10 @@ sgx_ocall_fn_t ocall_table[OCALL_NR] = {
     [OCALL_EDMM_MODIFY_PAGES_TYPE]   = sgx_ocall_edmm_modify_pages_type,
     [OCALL_EDMM_REMOVE_PAGES]        = sgx_ocall_edmm_remove_pages,
     [OCALL_EDMM_RESTRICT_PAGES_PERM] = sgx_ocall_edmm_restrict_pages_perm,
+    [OCALL_TAG_PROTECTION_KEY]       = sgx_ocall_tag_protection_key,
+    [OCALL_ALLOC_PROTECTION_KEY]     = sgx_ocall_alloc_protection_key,
+    [OCALL_FREE_PROTECTION_KEY]      = sgx_ocall_free_protection_key,
+    [OCALL_RETAG_PROTECTION_KEY]     = sgx_ocall_retag_protection_key,
     [OCALL_LOAD_PAGE_LIST]           = sgx_ocall_load_page_list,
 };
 

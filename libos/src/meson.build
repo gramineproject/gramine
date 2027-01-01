@@ -10,6 +10,7 @@ endif
 
 libos_sources = files(
     'bookkeep/libos_handle.c',
+    'bookkeep/libos_inproc.c',
     'bookkeep/libos_pid.c',
     'bookkeep/libos_process.c',
     'bookkeep/libos_signal.c',

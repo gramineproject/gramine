@@ -75,6 +75,10 @@ enum {
     OCALL_EDMM_MODIFY_PAGES_TYPE,
     OCALL_EDMM_REMOVE_PAGES,
     OCALL_LOAD_PAGE_LIST,
+    OCALL_TAG_PROTECTION_KEY,
+    OCALL_ALLOC_PROTECTION_KEY,
+    OCALL_FREE_PROTECTION_KEY,
+    OCALL_RETAG_PROTECTION_KEY,
     OCALL_NR,
 };
 
@@ -367,6 +371,26 @@ struct ocall_edmm_modify_pages_type {
 struct ocall_edmm_remove_pages {
     uint64_t addr;
     size_t count;
+};
+
+struct ocall_tag_protection_key {
+    uint64_t addr;
+    size_t size;
+    int32_t key; /* out: the allocated protection key */
+};
+
+struct ocall_alloc_protection_key {
+    int32_t key; /* out: the allocated protection key */
+};
+
+struct ocall_free_protection_key {
+    int32_t key; /* in: the protection key to release */
+};
+
+struct ocall_retag_protection_key {
+    uint64_t addr;
+    size_t size;
+    int32_t key; /* in: the protection key to govern the range */
 };
 
 #pragma pack(pop)

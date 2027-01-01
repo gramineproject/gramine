@@ -27,6 +27,115 @@ bool is_in_vdso(uintptr_t addr) {
     return (g_vdso_start || g_vdso_end) && g_vdso_start <= addr && addr < g_vdso_end;
 }
 
+/* The protection-key birth ranges registered by
+ * `_PalVirtualMemoryTagKey` and `_PalVirtualMemoryTagRange`:
+ * allocations made inside one of them are tagged with its key at
+ * allocation time.
+ *
+ * Each range is backed by ONE memfd, created at registration, and
+ * allocations inside the range map from that file at the range
+ * offset. The backing must be a single file: the generic allocation
+ * below is MAP_SHARED|MAP_ANONYMOUS, i.e. a new shmem file per
+ * allocation, and the host kernel refuses pkey_mprotect (EPERM)
+ * once roughly 16.7k pkey-tagged pages backed by distinct shmem
+ * files are concurrently mapped (measured on the frame pool, whose
+ * tagged homes accumulate monotonically until the switch-out sync
+ * fails with EACCES at pool page ~16722). Pages of one file carry
+ * the tag without that ceiling (the same measurement reaches
+ * 200000 pages). A free inside the range discards the file range
+ * (hole punch), so a later allocation there reads zeros, exactly
+ * as a fresh anonymous allocation does. */
+#define PKEY_TAG_RANGES_MAX 4
+static struct {
+    void* base;
+    size_t size;
+    int key;
+    int fd;
+} g_pkey_tag_ranges[PKEY_TAG_RANGES_MAX];
+static size_t g_pkey_tag_ranges_cnt = 0;
+
+#ifndef FALLOC_FL_KEEP_SIZE
+#define FALLOC_FL_KEEP_SIZE   0x01
+#endif
+#ifndef FALLOC_FL_PUNCH_HOLE
+#define FALLOC_FL_PUNCH_HOLE  0x02
+#endif
+
+static int pkey_tag_range_register(void* addr, size_t size, int key) {
+    for (size_t i = 0; i < g_pkey_tag_ranges_cnt; i++) {
+        if (g_pkey_tag_ranges[i].base == addr && g_pkey_tag_ranges[i].size == size) {
+            g_pkey_tag_ranges[i].key = key;
+            return 0;
+        }
+    }
+    if (g_pkey_tag_ranges_cnt >= PKEY_TAG_RANGES_MAX)
+        return PAL_ERROR_NOMEM;
+    long fd = DO_SYSCALL(memfd_create, "gramine_pkey_tag_range", /*flags=*/0);
+    if (fd < 0)
+        return unix_to_pal_error((int)fd);
+    long fret = DO_SYSCALL(ftruncate, (int)fd, (long)size);
+    if (fret < 0) {
+        DO_SYSCALL(close, (int)fd);
+        return unix_to_pal_error((int)fret);
+    }
+    g_pkey_tag_ranges[g_pkey_tag_ranges_cnt].base = addr;
+    g_pkey_tag_ranges[g_pkey_tag_ranges_cnt].size = size;
+    g_pkey_tag_ranges[g_pkey_tag_ranges_cnt].key  = key;
+    g_pkey_tag_ranges[g_pkey_tag_ranges_cnt].fd   = (int)fd;
+    g_pkey_tag_ranges_cnt++;
+    return 0;
+}
+
+static int pkey_tag_range_for(void* addr, size_t size) {
+    for (size_t i = 0; i < g_pkey_tag_ranges_cnt; i++) {
+        if (addr >= g_pkey_tag_ranges[i].base
+                && (uintptr_t)addr + size
+                       <= (uintptr_t)g_pkey_tag_ranges[i].base + g_pkey_tag_ranges[i].size)
+            return (int)i;
+    }
+    return -1;
+}
+
+static int pkey_tag_key_for(void* addr, size_t size) {
+    int idx = pkey_tag_range_for(addr, size);
+    return idx < 0 ? -1 : g_pkey_tag_ranges[idx].key;
+}
+
+int _PalVirtualMemoryTagKey(void* addr, size_t size, int* out_key) {
+    long key = DO_SYSCALL(pkey_alloc, 0, 0);
+    if (key < 0)
+        return unix_to_pal_error((int)key);
+    int ret = pkey_tag_range_register(addr, size, (int)key);
+    if (ret < 0) {
+        DO_SYSCALL(pkey_free, (int)key);
+        return ret;
+    }
+    *out_key = (int)key;
+    return 0;
+}
+
+int _PalVirtualMemoryAllocKey(int* out_key) {
+    long key = DO_SYSCALL(pkey_alloc, 0, 0);
+    if (key < 0)
+        return unix_to_pal_error((int)key);
+    *out_key = (int)key;
+    return 0;
+}
+
+int _PalVirtualMemoryFreeKey(int key) {
+    long ret = DO_SYSCALL(pkey_free, key);
+    return ret < 0 ? unix_to_pal_error((int)ret) : 0;
+}
+
+int _PalVirtualMemoryTagRange(void* addr, size_t size, int key) {
+    return pkey_tag_range_register(addr, size, key);
+}
+
+int _PalVirtualMemoryRetag(void* addr, size_t size, pal_prot_flags_t prot, int key) {
+    int ret = DO_SYSCALL(pkey_mprotect, addr, size, PAL_PROT_TO_LINUX(prot), key);
+    return ret < 0 ? unix_to_pal_error((int)ret) : 0;
+}
+
 int _PalVirtualMemoryAlloc(void* addr, size_t size, pal_prot_flags_t prot) {
     assert(WITHIN_MASK(prot, PAL_PROT_MASK));
     assert(addr);
@@ -34,8 +143,22 @@ int _PalVirtualMemoryAlloc(void* addr, size_t size, pal_prot_flags_t prot) {
     int flags = PAL_MEM_FLAGS_TO_LINUX(prot);
     int linux_prot = PAL_PROT_TO_LINUX(prot);
 
-    flags |= MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
-    void* res_addr = (void*)DO_SYSCALL(mmap, addr, size, linux_prot, flags, -1, 0);
+    /* An allocation fully inside a protection-key tag range maps
+     * from the range's single backing file at the range offset
+     * (see the registration comment); MAP_FIXED_NOREPLACE keeps the
+     * occupied-address behaviour (STREAMEXIST) identical. */
+    int tag_idx = pkey_tag_range_for(addr, size);
+    int tag_fd = tag_idx < 0 ? -1 : g_pkey_tag_ranges[tag_idx].fd;
+    uint64_t tag_off = tag_idx < 0 ? 0 : (uint64_t)((uintptr_t)addr - (uintptr_t)g_pkey_tag_ranges[tag_idx].base);
+
+    flags |= MAP_FIXED_NOREPLACE;
+    void* res_addr;
+    if (tag_fd >= 0) {
+        res_addr = (void*)DO_SYSCALL(mmap, addr, size, linux_prot, flags, tag_fd, tag_off);
+    } else {
+        flags |= MAP_ANONYMOUS;
+        res_addr = (void*)DO_SYSCALL(mmap, addr, size, linux_prot, flags, -1, 0);
+    }
 
     if (IS_PTR_ERR(res_addr)) {
         int ret = PTR_TO_ERR(res_addr);
@@ -50,6 +173,18 @@ int _PalVirtualMemoryAlloc(void* addr, size_t size, pal_prot_flags_t prot) {
 
     assert(res_addr == addr);
 
+    /* An allocation inside a protection-key birth range gains the
+     * range's key, with the protection the allocation itself
+     * carries. */
+    int tag_key = pkey_tag_key_for(addr, size);
+    if (tag_key >= 0) {
+        int ret = DO_SYSCALL(pkey_mprotect, addr, size, linux_prot, tag_key);
+        if (ret < 0) {
+            DO_SYSCALL(munmap, addr, size);
+            return unix_to_pal_error(ret);
+        }
+    }
+
     return 0;
 }
 
@@ -60,7 +195,22 @@ int _PalVirtualMemoryFree(void* addr, size_t size) {
                   "maximum number of mappings would be exceeded. Gramine cannot handle this case. "
                   "You may want to increase the value in /proc/sys/vm/max_map_count.");
     }
-    return ret < 0 ? unix_to_pal_error(ret) : 0;
+    if (ret < 0)
+        return unix_to_pal_error(ret);
+    /* A free fully inside a protection-key tag range also discards
+     * the range's backing-file range, so the next allocation there
+     * reads zeros (see the registration comment). The punch is
+     * unconditional for in-range frees: it is a no-op for offsets
+     * never written through the file (in particular pages mapped
+     * before the range was registered, whose content lived in
+     * their own per-allocation files and died with the munmap). */
+    int tag_idx = pkey_tag_range_for(addr, size);
+    if (tag_idx >= 0 && g_pkey_tag_ranges[tag_idx].fd >= 0) {
+        uint64_t off = (uint64_t)((uintptr_t)addr - (uintptr_t)g_pkey_tag_ranges[tag_idx].base);
+        (void)DO_SYSCALL(fallocate, g_pkey_tag_ranges[tag_idx].fd,
+                         FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, (long)size);
+    }
+    return 0;
 }
 
 int _PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {

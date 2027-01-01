@@ -5,6 +5,7 @@
  * Implementation of system call "execve".
  */
 
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_lock.h"
 #include "libos_process.h"
@@ -30,7 +31,21 @@ noreturn static void __libos_syscall_execve_rtld(void* new_argp, elf_auxv_t* new
 
     size_t count;
     struct libos_vma_info* vmas;
-    ret = dump_all_vmas(/*include_unmapped=*/true, &vmas, &count);
+    /* INPROC-0003-ALIGN: this dump relies on the VMA tree holding only the current
+     * process's records (plus LibOS-internal ones), which the patch 0005 window
+     * form's switch machinery maintains; see `dump_all_vmas` in
+     * `libos/src/bookkeep/libos_vma.c`. Under the slot form other tenants'
+     * records stand in the tree permanently, so the dump is scoped to the
+     * exec'ing process (`dump_all_vmas_for_process`); the unmap loop below
+     * then touches only this process's own mappings either way.
+     * The image loading below goes through the trusted-file loading path reworked by
+     * patch 0003; patch 0005 does not modify that path. */
+    if (inproc_is_enabled()) {
+        ret = dump_all_vmas_for_process(get_cur_process(), /*include_unmapped=*/true,
+                                         &vmas, &count);
+    } else {
+        ret = dump_all_vmas(/*include_unmapped=*/true, &vmas, &count);
+    }
     if (ret < 0) {
         goto error;
     }
@@ -46,7 +61,14 @@ noreturn static void __libos_syscall_execve_rtld(void* new_argp, elf_auxv_t* new
             BUG();
         }
         if (!(vma->flags & VMA_UNMAPPED)) {
-            if (PalVirtualMemoryFree(vma->addr, vma->length) < 0) {
+            /* In-enclave shared mappings (patch 0005): dropping this process's view
+             * must not free the shared-zone pages while other processes still
+             * reference the allocation. */
+            bool free_pages = true;
+            if (inproc_is_enabled() && inproc_addr_is_shared(vma->addr)) {
+                free_pages = inproc_shared_release(vma->addr);
+            }
+            if (free_pages && PalVirtualMemoryFree(vma->addr, vma->length) < 0) {
                 BUG();
             }
         }
@@ -54,6 +76,10 @@ noreturn static void __libos_syscall_execve_rtld(void* new_argp, elf_auxv_t* new
     }
 
     free_vma_info_array(vmas, count);
+
+    /* The old image is unmapped; drop its stored copy (patch 0005, no-op when the
+     * feature is disabled). */
+    inproc_on_exec(get_cur_process());
 
     lock(&g_process.fs_lock);
     struct libos_handle* exec = g_process.exec;
@@ -112,14 +138,16 @@ static int libos_syscall_execve_rtld(struct libos_handle* hdl, char** argv,
     elf_auxv_t* new_auxv;
 
     ret = init_process_cmdline((const char* const*)argv);
-    if (ret < 0)
+    if (ret < 0) {
         return ret;
+    }
 
     /* note the typecast of argv here: the C standard disallows implicit conversion of `char**` ->
      * `const char* const*`, but in reality it is safe to do */
     ret = init_stack((const char* const*)argv, envp, &new_argp, &new_auxv);
-    if (ret < 0)
+    if (ret < 0) {
         return ret;
+    }
 
     /* We are done using this handle and we got the ownership from the caller. */
     put_handle(hdl);
@@ -137,19 +165,22 @@ long libos_syscall_execve(const char* file, const char* const* argv, const char*
     int ret = 0, argc = 0;
     const char* const empty_argv[1] = {NULL};
 
-    if (!is_user_string_readable(file))
+    if (!is_user_string_readable(file)) {
         return -EFAULT;
+    }
 
     if (!argv) {
         argv = empty_argv;
     } else {
         for (const char* const* a = argv; /* no condition */; a++, argc++) {
-            if (!is_user_memory_readable(a, sizeof(*a)))
-                return -EFAULT;
+            if (!is_user_memory_readable(a, sizeof(*a))) {
+                        return -EFAULT;
+            }
             if (*a == NULL)
                 break;
-            if (!is_user_string_readable(*a))
-                return -EFAULT;
+            if (!is_user_string_readable(*a)) {
+                        return -EFAULT;
+            }
         }
     }
 
@@ -158,19 +189,45 @@ long libos_syscall_execve(const char* file, const char* const* argv, const char*
         envp = migrated_envp;
 
     for (const char* const* e = envp; /* no condition*/; e++) {
-        if (!is_user_memory_readable(e, sizeof(*e)))
-            return -EFAULT;
+        if (!is_user_memory_readable(e, sizeof(*e))) {
+                return -EFAULT;
+        }
         if (*e == NULL)
             break;
-        if (!is_user_string_readable(*e))
-            return -EFAULT;
+        if (!is_user_string_readable(*e)) {
+                return -EFAULT;
+        }
     }
 
     struct libos_handle* exec = NULL;
     char** new_argv = NULL;
+    /* INPROC-0003-ALIGN: `load_and_check_exec` (`libos/src/libos_rtld.c`, reworked by
+     * patch 0003) is called unchanged; patch 0005 only scopes the surrounding process
+     * state (own threads, own VMAs, own handle map) around it. */
     ret = load_and_check_exec(file, argv, &exec, &new_argv);
     if (ret < 0) {
         return ret;
+    }
+
+    /* Patch 0005, slot form: the exec class transition (Item 14's
+     * invariant: the ET_EXEC territory is taken or released here, on
+     * a class change) runs now that the image is settled and before
+     * any state is touched, so a refusal (the territory held by
+     * another process, or no free span for a holder becoming a slot
+     * process) fails the exec with the process intact. */
+    if (inproc_is_enabled()) {
+        uint16_t new_type = 0;
+        if (rtld_peek_elf_type(exec, &new_type) == 0) {
+            ret = inproc_exec_transition(get_cur_process(), new_type);
+            if (ret < 0) {
+                put_handle(exec);
+                if (new_argv) {
+                    free(*new_argv);
+                    free(new_argv);
+                }
+                        return ret;
+            }
+        }
     }
 
     /* If `execve` is invoked concurrently by multiple threads, let only one succeed. From this

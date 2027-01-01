@@ -5,6 +5,7 @@
 
 #include "libos_fs.h"
 #include "libos_fs_lock.h"
+#include "libos_inproc.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
 #include "linux_abi/fs.h"
@@ -607,6 +608,7 @@ int file_lock_set(struct libos_dentry* dent, struct libos_file_lock* file_lock, 
 
         unlock(&g_fs_lock_lock);
         ret = event_wait_with_retry(event);
+        inproc_after_wait();
         lock(&g_fs_lock_lock);
         if (ret < 0)
             goto out;

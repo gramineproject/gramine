@@ -217,6 +217,11 @@ int _PalEventWait(PAL_HANDLE handle, uint64_t* timeout_us);
 int _PalVirtualMemoryAlloc(void* addr, uint64_t size, pal_prot_flags_t prot);
 int _PalVirtualMemoryFree(void* addr, uint64_t size);
 int _PalVirtualMemoryProtect(void* addr, uint64_t size, pal_prot_flags_t prot);
+int _PalVirtualMemoryTagKey(void* addr, uint64_t size, int* out_key);
+int _PalVirtualMemoryAllocKey(int* out_key);
+int _PalVirtualMemoryFreeKey(int key);
+int _PalVirtualMemoryTagRange(void* addr, uint64_t size, int key);
+int _PalVirtualMemoryRetag(void* addr, uint64_t size, pal_prot_flags_t prot, int key);
 
 /* PalObject calls */
 void _PalObjectDestroy(PAL_HANDLE object_handle);
@@ -317,8 +322,11 @@ const char* pal_event_name(enum pal_event event);
 extern int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_flags);
 extern int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr, uintptr_t fill_addr,
                                                 bool page_was_present);
+extern pal_prot_flags_t (*g_mem_bkeep_fault_prot_limit_upcall)(uintptr_t addr,
+                                                               pal_prot_flags_t vma_prot);
 
 bool _PalLazyPageFillSupported(void);
+bool _PalPageProtectSupported(void);
 
 void _PalGetLazyCommitPages(uintptr_t addr, size_t size, uint8_t* bitvector);
 int _PalFreeThenLazyReallocCommittedPages(void* addr, uint64_t size);

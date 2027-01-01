@@ -216,6 +216,9 @@ static noreturn void accept_driver_main(void) {
 
 static int accept_driver_wrapper(void* arg) {
     __UNUSED(arg);
+    /* A LibOS thread start: open the frame pool's protection key for
+     * this thread's LibOS execution (patch 0005, see libos_inproc.h). */
+    inproc_pkru_enter_libos();
     assert(g_accept_driver_thread);
 
     libos_tcb_init();

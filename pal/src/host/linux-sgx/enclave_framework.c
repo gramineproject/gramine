@@ -816,6 +816,10 @@ int _PalStreamSecureWrite(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t* buf, size_t l
     return ret;
 }
 
+size_t _PalStreamSecureBytesAvail(LIB_SSL_CONTEXT* ssl_ctx) {
+    return lib_SSLBytesAvail(ssl_ctx);
+}
+
 int _PalStreamSecureSave(LIB_SSL_CONTEXT* ssl_ctx, const uint8_t** obuf, size_t* olen) {
     assert(obuf);
     assert(olen);

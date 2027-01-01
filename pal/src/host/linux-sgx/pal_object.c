@@ -20,19 +20,27 @@
 int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags_t* events,
                           pal_wait_flags_t* ret_events, uint64_t* timeout_us) {
     struct pollfd* fds = NULL;
+    bool* buffered_read = NULL;
     bool allocate_on_stack = count <= NFDS_LIMIT_TO_USE_STACK;
 
     if (allocate_on_stack) {
         static_assert(sizeof(*fds) * NFDS_LIMIT_TO_USE_STACK <= 128,
                       "Would use too much space on stack, reduce the limit");
         fds = __builtin_alloca(count * sizeof(*fds));
+        buffered_read = __builtin_alloca(count * sizeof(*buffered_read));
     } else {
         fds = malloc(count * sizeof(*fds));
         if (!fds) {
             return PAL_ERROR_NOMEM;
         }
+        buffered_read = malloc(count * sizeof(*buffered_read));
+        if (!buffered_read) {
+            free(fds);
+            return PAL_ERROR_NOMEM;
+        }
     }
     memset(fds, 0, count * sizeof(*fds));
+    memset(buffered_read, 0, count * sizeof(*buffered_read));
 
     bool have_handshake_error = false;
 
@@ -54,7 +62,10 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
             fds[i].events = fdevents;
 
             if (handle->hdr.type == PAL_TYPE_PIPE || handle->hdr.type == PAL_TYPE_PIPECLI) {
-                if (!pipe_handshake_wait(handle)) {
+                if (pipe_handshake_wait(handle)) {
+                    if (events[i] & PAL_WAIT_READ)
+                        buffered_read[i] = pipe_bytes_avail(handle) > 0;
+                } else {
                     /* A pipe whose handshake failed or did not resolve within the bound is
                      * reported as an error event on this handle alone (the event translation
                      * below turns the PAL_HANDLE_FD_ERROR flag into PAL_WAIT_ERROR, which the
@@ -106,6 +117,15 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
         }
     }
 
+    bool have_buffered_read = false;
+    for (size_t i = 0; i < count; i++) {
+        if (buffered_read[i]) {
+            have_buffered_read = true;
+            break;
+        }
+    }
+    uint64_t immediate_timeout = 0;
+
     uint64_t deadline_us = 0;
     /* Last remaining time on the caller's budget observed inside the sliced
      * wait, for the write-back at `out` below. */
@@ -133,8 +153,10 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
             }
             uint64_t remaining = deadline_us - now_us;
             last_remaining_us = remaining;
-            slice_us = remaining < 10000 ? remaining : 10000;
+            slice_us = have_buffered_read ? 0 : (remaining < 10000 ? remaining : 10000);
             wait_timeout = &slice_us;
+        } else if (have_buffered_read) {
+            wait_timeout = &immediate_timeout;
         }
 
         for (size_t i = 0; i < count; i++)
@@ -160,6 +182,8 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
                 ret_events[i] |= PAL_WAIT_READ;
             if (fds[i].revents & POLLOUT)
                 ret_events[i] |= PAL_WAIT_WRITE;
+            if (buffered_read[i])
+                ret_events[i] |= PAL_WAIT_READ;
 
             /* FIXME: something is wrong here, it reads and writes to flags without any locks... */
 
@@ -240,6 +264,7 @@ out:
     }
     if (!allocate_on_stack) {
         free(fds);
+        free(buffered_read);
     }
     return ret;
 }

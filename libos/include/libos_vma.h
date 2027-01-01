@@ -141,6 +141,11 @@ bool is_in_adjacent_user_vmas_full_range(const void* addr, size_t length, int pr
  * The returned array can be subsequently freed by `free_vma_info_array`.
  */
 int dump_all_vmas(bool include_unmapped, struct libos_vma_info** out_infos, size_t* out_count);
+/* Same as `dump_all_vmas`, but dumps only the records owned by
+ * `proc` (patch 0005: with several processes' records in the tree,
+ * `execve`'s teardown must be scoped to the exec'ing process). */
+int dump_all_vmas_for_process(struct libos_process* proc, bool include_unmapped,
+                              struct libos_vma_info** out_infos, size_t* out_count);
 /*
  * Same as `dump_all_vmas`, but dumps only in `[begin; end)` range.
  */
@@ -166,6 +171,34 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
                               uint64_t reload_end);
 
 void debug_print_all_vmas(void);
+
+/* In-enclave multi-process support (patch 0005). `struct libos_process` is defined in
+ * `libos_process.h`. */
+struct libos_process;
+
+/* Marks the VMA starting at `begin_addr` as an explicitly shared in-enclave mapping. */
+int bkeep_vma_set_inproc_shared(void* begin_addr);
+
+/* Allocates a fresh range for the active process, releasing parked processes'
+ * ranges on demand where the allocation collides with one (in-enclave
+ * multi-process mode only; a plain `PalVirtualMemoryAlloc` otherwise). Used at
+ * the fresh-allocation sites whose range the bookkeeping has already proven
+ * free in the active process's tree. */
+int inproc_pal_alloc(void* addr, size_t size, pal_prot_flags_t prot);
+/* Slot-form fork (patch 0005): builds `child`'s VMA records as
+ * `parent`'s records shifted by `delta` (the child's span base minus
+ * the parent's) and inserts them into the VMA tree directly, sharing
+ * frames copy-on-write. Every writable page of the copy is given a
+ * private frame with its in-span pointer values translated by
+ * `delta` (the value scan in `inproc_slot_scan_fixup_page`), and
+ * the read-only pages' pointer words are carried by the relocation
+ * pass over the loaded objects' tables. */
+int vma_inproc_clone_vmas_slot(struct libos_process* parent, struct libos_process* child,
+                               uintptr_t delta, uintptr_t parent_tls);
+/* Removes all of the process's VMA records from the global tree and frees
+ * their window pages; shared-zone pages are freed only when their last registry
+ * reference drops. Used on process exit. */
+void vma_inproc_remove_all(struct libos_process* proc);
 
 /* Returns the peak amount of memory usage */
 size_t get_peak_memory_usage(void);

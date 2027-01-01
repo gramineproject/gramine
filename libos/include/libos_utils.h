@@ -37,6 +37,10 @@ int load_elf_object(struct libos_handle* file, struct link_map** out_map);
 int load_elf_interp(struct link_map* exec_map);
 int load_and_check_exec(const char* path, const char* const* argv, struct libos_handle** out_exec,
                         char*** out_new_argv);
+/* Reads the ELF header of an open executable handle and returns its
+ * `e_type` (ET_DYN, ET_EXEC, ...) in `out_type`. Returns a negative
+ * error when the handle does not hold a valid ELF object. */
+int rtld_peek_elf_type(struct libos_handle* file, uint16_t* out_type);
 noreturn void execute_elf_object(struct link_map* exec_map, void* argp, elf_auxv_t* auxp);
 void remove_loaded_elf_objects(void);
 int init_brk_from_executable(struct link_map* exec_map);

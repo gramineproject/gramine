@@ -6,6 +6,7 @@
 
 #include "libos_checkpoint.h"
 #include "libos_fs.h"
+#include "libos_inproc.h"
 #include "libos_internal.h"
 #include "libos_ipc.h"
 #include "libos_lock.h"
@@ -31,6 +32,9 @@ struct libos_clone_args {
 };
 
 static int clone_implementation_wrapper(void* arg_) {
+    /* A LibOS thread start: open the frame pool's protection key for
+     * this thread's LibOS execution (patch 0005, see libos_inproc.h). */
+    inproc_pkru_enter_libos();
     /* The child thread created by PAL is now running on the PAL allocated stack. We need to switch
      * to the user provided stack. */
 
@@ -42,6 +46,18 @@ static int clone_implementation_wrapper(void* arg_) {
 
     libos_tcb_init();
     set_cur_thread(my_thread);
+
+    /* Patch 0005: the newborn joins the thread list before any wait
+     * below can park it. A thread the scheduler's walks cannot see
+     * cannot make its process a candidate: if this wrapper's gate
+     * (further down) parks the thread while its process is inactive,
+     * the process must still compete through it at the next
+     * selection (measured: prio_cluster_revival lost a revived
+     * cluster's candidacy while its worker sat at the gate, outside
+     * the list). The creator-side creation accounting already covers
+     * the thread from before `PalThreadCreate`; nothing below this
+     * point touches user memory until after the gate. */
+    add_thread(my_thread);
 
     /* only now we can call LibOS/PAL functions because they require a set-up TCB;
      * do not move the below functions before libos_tcb_init/set_cur_thread()! */
@@ -70,8 +86,6 @@ static int clone_implementation_wrapper(void* arg_) {
     if (vma_info.file) {
         put_handle(vma_info.file);
     }
-
-    add_thread(my_thread);
 
     /* Copy regs before we let the parent release them. */
     PAL_CONTEXT regs;
@@ -165,37 +179,47 @@ static long do_clone_new_vm(IDTYPE child_vmid, unsigned long flags, struct libos
 
     lock(&g_process.fs_lock);
     rwlock_read_lock(&g_process_id_lock);
-    struct libos_process process_description = {
-        .pid = thread->tid,
-        .ppid = g_process.pid,
-        .pgid = g_process.pgid,
-        .sid = g_process.sid,
-        .root = g_process.root,
-        .cwd = g_process.cwd,
-        .umask = g_process.umask,
-        .exec = g_process.exec,
-    };
+    /* The process description is heap-allocated: `struct libos_process` is
+     * large since patch 0005 moved the per-process state (including the signal
+     * queues) into it, and a by-value copy on this thread's LibOS stack
+     * overruns the stack on the fork path. */
+    struct libos_process* process_description = malloc(sizeof(*process_description));
+    if (!process_description) {
+        rwlock_read_unlock(&g_process_id_lock);
+        unlock(&g_process.fs_lock);
+        destroy_child_process(child_process);
+        return -ENOMEM;
+    }
+    memset(process_description, 0, sizeof(*process_description));
+    process_description->pid   = thread->tid;
+    process_description->ppid  = g_process.pid;
+    process_description->pgid  = g_process.pgid;
+    process_description->sid   = g_process.sid;
+    process_description->root  = g_process.root;
+    process_description->cwd   = g_process.cwd;
+    process_description->umask = g_process.umask;
+    process_description->exec  = g_process.exec;
     rwlock_read_unlock(&g_process_id_lock);
 
-    get_dentry(process_description.root);
-    get_dentry(process_description.cwd);
-    get_handle(process_description.exec);
+    get_dentry(process_description->root);
+    get_dentry(process_description->cwd);
+    get_handle(process_description->exec);
 
     unlock(&g_process.fs_lock);
 
-    INIT_LISTP(&process_description.children);
-    INIT_LISTP(&process_description.zombies);
+    INIT_LISTP(&process_description->children);
+    INIT_LISTP(&process_description->zombies);
 
-    clear_lock(&process_description.fs_lock);
-    clear_lock(&process_description.children_lock);
+    clear_lock(&process_description->fs_lock);
+    clear_lock(&process_description->children_lock);
 
-    child_process->pid = process_description.pid;
+    child_process->pid = process_description->pid;
     child_process->child_termination_signal = flags & CSIGNAL;
     child_process->uid = thread->uid;
     child_process->vmid = child_vmid;
 
     long ret = create_process_and_send_checkpoint(&migrate_fork, child_process,
-                                                  &process_description, thread);
+                                                  process_description, thread);
 
     if (parent_stack) {
         pal_context_set_sp(self->libos_tcb->context.regs, parent_stack);
@@ -203,21 +227,22 @@ static long do_clone_new_vm(IDTYPE child_vmid, unsigned long flags, struct libos
 
     thread->libos_tcb = NULL;
 
-    put_handle(process_description.exec);
-    put_dentry(process_description.cwd);
-    put_dentry(process_description.root);
+    put_handle(process_description->exec);
+    put_dentry(process_description->cwd);
+    put_dentry(process_description->root);
 
     if (ret >= 0) {
         if (set_parent_tid) {
             *set_parent_tid = thread->tid;
         }
 
-        ret = process_description.pid;
+        ret = process_description->pid;
     } else {
         /* Child creation failed, so it was not added to the children list. */
         destroy_child_process(child_process);
     }
 
+    free(process_description);
     return ret;
 }
 
@@ -361,7 +386,13 @@ long libos_syscall_clone(unsigned long flags, unsigned long user_stack_addr, int
         }
     }
 
-    IDTYPE tid = get_new_id(/*move_ownership_to=*/new_vmid);
+    /* Patch 0005: an in-enclave child's id stays owned by this instance: the
+     * child is hosted here, so this instance's allocator must keep tracking the
+     * id for its eventual `release_id`. The cross-enclave form moves ownership
+     * to the child's instance, which tracks the id there. */
+    IDTYPE tid = get_new_id(/*move_ownership_to=*/clone_new_process && inproc_hosting_current()
+                                                 ? 0
+                                                 : new_vmid);
     if (!tid) {
         log_error("Could not allocate a tid!");
         ret = -EAGAIN;
@@ -370,6 +401,30 @@ long libos_syscall_clone(unsigned long flags, unsigned long user_stack_addr, int
     thread->tid = tid;
 
     if (clone_new_process) {
+        if (inproc_hosting_current()) {
+            /* In-enclave form of a new process (patch 0005): no new enclave is
+             * created; the child process is hosted by this LibOS instance and the
+             * child thread is started by `inproc_clone_process`, which takes
+             * ownership of `thread` on success. The hosting test is the current
+             * process's class: a window-class process hosts here, a slot-class
+             * process hosts here, and a process outside the in-enclave form
+             * (an ET_EXEC initial program, form ruling of 2026-12-31) takes the
+             * original new-enclave-instance path below, untouched. */
+            ret = inproc_clone_process(new_vmid, flags, thread, tls, user_stack_addr,
+                                       set_parent_tid);
+            if (ret < 0) {
+                /* The child was not started; we still own `thread`. The id
+                 * stayed owned by this instance (see the allocation above), so
+                 * releasing it is a local allocator operation: clean the
+                 * thread's copy so `put_thread` does not release it, and
+                 * release it here. */
+                thread->tid = 0;
+                put_thread(thread);
+                release_id(tid);
+            }
+            return ret;
+        }
+
         ret = do_clone_new_vm(new_vmid, flags, thread, tls, user_stack_addr, set_parent_tid);
 
         /* We should not have saved any references to this thread anywhere and `put_thread` below
@@ -463,6 +518,7 @@ long libos_syscall_clone(unsigned long flags, unsigned long user_stack_addr, int
 
     PalEventSet(new_args.create_event);
     ret = event_wait_with_retry(new_args.initialize_event);
+    inproc_after_wait();
     if (ret < 0) {
         /* XXX: Currently it doesn't seem possible to cleanly handle this error - the child thread
          * might be running correctly. */

@@ -10,9 +10,12 @@
 
 #include <stdalign.h>
 
+#include <asm/errno.h>
+
 #include "api.h"
 #include "asan.h"
 #include "cpu.h"
+#include "enclave_ocalls.h"
 #include "pal.h"
 #include "pal_error.h"
 #include "pal_internal.h"
@@ -26,6 +29,17 @@ int _PalVirtualMemoryAlloc(void* addr, uint64_t size, pal_prot_flags_t prot) {
     assert(sgx_is_completely_within_enclave(addr, size));
 
     if (g_pal_linuxsgx_state.edmm_enabled) {
+        /* The direct PAL answers PAL_ERROR_STREAMEXIST for an allocation
+         * over an already-mapped range (mmap with MAP_FIXED_NOREPLACE);
+         * mirror that contract here (patch 0005): re-adding an already
+         * committed page would fail its EACCEPT and kill the enclave.
+         * Callers that re-allocate a live range (the in-enclave frame
+         * layer is one) fall back to a protection change on this answer,
+         * exactly as on the direct PAL. */
+        if (sgx_edmm_range_has_committed_pages((uintptr_t)addr, size / PAGE_SIZE)) {
+            return PAL_ERROR_STREAMEXIST;
+        }
+
         int ret = maybe_commit_pages((uintptr_t)addr, size / PAGE_SIZE, prot);
         if (ret < 0)
             return ret;
@@ -113,6 +127,76 @@ int _PalVirtualMemoryProtect(void* addr, uint64_t size, pal_prot_flags_t prot) {
     }
 
     return 0;
+}
+
+int _PalVirtualMemoryTagKey(void* addr, uint64_t size, int* out_key) {
+    assert(IS_ALIGNED_PTR(addr, PAGE_SIZE) && IS_ALIGNED(size, PAGE_SIZE));
+    assert(sgx_is_completely_within_enclave(addr, size));
+
+    int key = -1;
+    int ret = ocall_tag_protection_key((uint64_t)(uintptr_t)addr, size, &key);
+    if (ret < 0)
+        return ret;
+    *out_key = key;
+    return 0;
+}
+
+int _PalVirtualMemoryAllocKey(int* out_key) {
+    int key = -1;
+    int ret = ocall_alloc_protection_key(&key);
+    if (ret < 0)
+        return ret;
+    *out_key = key;
+    return 0;
+}
+
+int _PalVirtualMemoryFreeKey(int key) {
+    return ocall_free_protection_key(key);
+}
+
+/* The retag ocall reports host errnos; the one the callers
+ * distinguish is the unmapped-range report, which maps to
+ * PAL_ERROR_NOMEM exactly like a protect's. */
+static int retag_ocall_error(int ret) {
+    if (ret == -ENOMEM)
+        return PAL_ERROR_NOMEM;
+    if (ret == -EINVAL)
+        return PAL_ERROR_INVAL;
+    return PAL_ERROR_DENIED;
+}
+
+int _PalVirtualMemoryTagRange(void* addr, uint64_t size, int key) {
+    assert(IS_ALIGNED_PTR(addr, PAGE_SIZE) && IS_ALIGNED(size, PAGE_SIZE));
+    assert(sgx_is_completely_within_enclave(addr, size));
+
+    /* Registering the range is all that happens here: the key is
+     * applied to each page at the moment the PAL commits it (see
+     * `sgx_edmm_apply_birth_key`). Applying the key over the range up
+     * front, as a plain retag would, is measured to poison the range
+     * on this PAL: the host's add-on-fault path never adds the first
+     * page inside a range whose key was applied before the page
+     * existed, and the allocation that needs the page spins in the
+     * EACCEPT retry. A page cannot be observed before its first
+     * commit, so commit-time application gives every page in the
+     * range the birth key from birth, as the direct PAL's
+     * registration table does on its side. */
+    return sgx_edmm_register_birth_range((uint64_t)(uintptr_t)addr, size, key);
+}
+
+int _PalVirtualMemoryRetag(void* addr, uint64_t size, pal_prot_flags_t prot, int key) {
+    __UNUSED(prot);
+    assert(IS_ALIGNED_PTR(addr, PAGE_SIZE) && IS_ALIGNED(size, PAGE_SIZE));
+    assert(sgx_is_completely_within_enclave(addr, size));
+
+    /* The in-enclave protection is governed by the enclave page
+     * metadata, not by the host page tables; the key lives in the
+     * host page tables, and applying it there is the whole call.
+     * The application covers the range's present pages only: a key
+     * applied to a page the tracker records in neither committed
+     * nor lazily committed state poisons the EACCEPTCOPY that
+     * later publishes that page (see `sgx_edmm_retag_pages`). */
+    int ret = sgx_edmm_retag_pages((uint64_t)(uintptr_t)addr, size / PAGE_SIZE, key);
+    return ret < 0 ? retag_ocall_error(ret) : 0;
 }
 
 uint64_t _PalMemoryQuota(void) {
